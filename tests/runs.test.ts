@@ -13,8 +13,9 @@
 // has stopped; a retry doesn't get its own session back; retries overwrite usage or replayed results count it twice; a run
 // that keeps failing goes on spending for good, stops without telling the owner, or takes newer events down with it.
 // A report of starting is taken whatever it holds, however long; stopping a run that isn't there or has ended crashes,
-// or marks it as stopping.
+// or marks it as stopping. A round nobody has heard from is refused as though it had ended, or stays that way for good.
 // Reloading rules must not combine an old agent with a new folder, or change an already claimed job and its worker.
+// A rule moved to another group counts what it already has going in its old group, so it runs twice at once (issue #362).
 // Rule and agent limits must hold across different subjects and rules, without losing their separate queued work.
 // A card about a failing run hands the owner an agent's whole multi-line error.
 import assert from "node:assert/strict";
@@ -109,6 +110,29 @@ test("queued work takes the current agent and folder together; a held claim keep
     cancel(first.run, at(6));
     assert.deepEqual(cancels("w2"), [first.run]);
     assert.deepEqual(cancels("w3"), []);
+  } finally {
+    hub.execute("rules", [before], at(7));
+  }
+});
+
+test("a rule moved to another group still runs one at a time, counting the run it has going", async () => {
+  clean();
+  const hub = await import("./hub.ts");
+  const before = hub.getView().get("config", "rules")!.value;
+  const next = structuredClone(before);
+  next.rules[1].group = "moved";
+  ingest("ops", alert("first"), at(0));
+  const first = claim("w2", at(1))!;
+  try {
+    // Queued before the change, so the queued run has to move as well as the one going.
+    ingest("ops", alert("second"), at(2));
+    hub.execute("rules", [next], at(3));
+    assert.equal(claim("w2", at(4)), null, "the rule already has a run going");
+    finish(first.run, first.token, { outcome: "done" }, at(5));
+    assert.deepEqual(
+      claim("w2", at(6))!.context.events.map((e) => e.subject),
+      ["second"],
+    );
   } finally {
     hub.execute("rules", [before], at(7));
   }
@@ -614,6 +638,54 @@ test("stopping a run that isn't there, or has already ended, is refused and chan
     job.run,
   ])!;
   assert.deepEqual([row.state, row.cancel_at], ["done", null]);
+});
+
+test("stopping a round nobody has heard from ends it instead of saying it had already ended", () => {
+  clean();
+  ingest("ops", alert("u"), at(0));
+  const job = claim("w1", at(0))!;
+  heartbeat("w1", [job.run], at(0));
+  // The worker keeps coming back but no longer lists this round, so past the lease the hub stops knowing if it ran.
+  heartbeat("w1", [], at(6));
+  sweep(at(6));
+  assert.equal(state(job.run), "unknown");
+  assert.deepEqual(cancels("w1"), []);
+  cancel(job.run, at(7));
+  const row = one<{ state: string; summary: string | null; finished_at: string | null }>(
+    "SELECT state, summary, finished_at FROM runs WHERE id = ?",
+    [job.run],
+  )!;
+  assert.equal(row.state, "cancelled");
+  assert.match(row.summary ?? "", /没有回音/);
+  assert.ok(row.finished_at);
+  // The card that said nobody knew how it went is closed, and nothing is left waiting for a worker that stopped reporting it.
+  assert.equal(told().find((card) => card.key === `run:${job.run}:unknown`)?.state, "closed");
+  assert.deepEqual(cancels("w1"), []);
+  // It stays ended: later sweeps can't put it back to unknown, and its token no longer finishes anything.
+  sweep(at(24 * 60));
+  assert.equal(state(job.run), "cancelled");
+  assert.throws(() => finish(job.run, job.token, { outcome: "done", summary: "后来交上来了" }, at(8)), AuthError);
+});
+
+test("a round asked to stop, then lost by its worker, ends with no stop left pending", () => {
+  clean();
+  ingest("ops", alert("u"), at(0));
+  const job = claim("w1", at(0))!;
+  heartbeat("w1", [job.run], at(0));
+  // The owner asks this round to stop while the worker still holds it, so the stop waits for the worker to say it stopped.
+  cancel(job.run, at(1));
+  assert.equal(state(job.run), "claimed");
+  // The worker keeps coming back but no longer lists it, so past the lease the hub stops knowing if it ran at all — and the
+  // stop being waited on is one no process can answer.
+  heartbeat("w1", [], at(6));
+  sweep(at(6));
+  assert.equal(state(job.run), "unknown");
+  cancel(job.run, at(7));
+  const row = one<{ state: string; cancel_at: string | null }>("SELECT state, cancel_at FROM runs WHERE id = ?", [
+    job.run,
+  ])!;
+  // Ending it has to forget the stop it was waiting on, or the round reads as still stopping after it has ended.
+  assert.deepEqual([row.state, row.cancel_at], ["cancelled", null]);
 });
 
 test("a report of starting is bounded, and a refused one changes nothing", () => {
