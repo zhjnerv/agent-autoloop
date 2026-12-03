@@ -8,7 +8,7 @@ import { AGENT, git, matches, PLAIN_FILE_MODES, type Reviewer, type Settings } f
 import { inTheApp } from "../codex/agent.ts";
 import { findProgram, tail } from "../../worker/agents.ts";
 import { reviewCovers, reviewSignature, selectReview, type SharedPolicy } from "./review-policy.ts";
-import { ledger, OWNER, renderRound, stalled } from "./review-ledger.ts";
+import { ledger, renderRound, stalled } from "./review-ledger.ts";
 
 export { readSharedPolicy, selectReview, sharedPolicy, type SharedPolicy } from "./review-policy.ts";
 
@@ -59,11 +59,6 @@ export function codexCommand(output: string, effort: string, model = "gpt-6.2-so
     "-",
   ];
 }
-
-const BELOW_XHIGH = ["none", "minimal", "low", "medium", "high"];
-/** The depth a review runs at: the reviewer's own, and no less than xhigh on a path the project reviews in depth. */
-export const depth = (configured = "high", inDepth: boolean) =>
-  inDepth && BELOW_XHIGH.includes(configured) ? "xhigh" : configured;
 
 /** The parent a clean sync with main left the branch's work on. A merge that changed anything, or of another branch, is the author's. */
 function beforeSync(bare: string, main: string, head: string) {
@@ -117,9 +112,6 @@ export function declaredAgent(
   return AGENT.test(agent) ? agent : null;
 }
 
-/** The owner's word on a change two rounds of review couldn't settle, recorded by a trusted account. */
-export const ownerContext = (number: number) => `delivery-owner/${number}`;
-
 const OCTOPUS = {
   title: "这个 PR 含章鱼合并，审查看不到它带来的改动",
   text: "一次合并三个及以上分支的提交，内容进不了审查。改成普通的两两合并后重新交付。",
@@ -159,12 +151,12 @@ function scope(bare: string, main: string, head: string, config: Settings, since
   return {
     base,
     needsReview: paths.length > 0 && !internalOnly,
-    inDepth: paths.some((path) => matches(path, config.review.xhigh)),
+    mustReview: paths.some((path) => matches(path, config.review.xhigh)),
   };
 }
 
 /** Tests get a light read: whether they test what they claim to. A project's guard tests, and anything on a path it
- * reviews in depth or in its workflows, are read like code. */
+ * always reviews or in its workflows, are read like code. */
 const isTest = (path: string, config: Settings) =>
   !/(^|\/)guard-[^/]*$/.test(path) &&
   !path.startsWith(".github/") &&
@@ -181,7 +173,7 @@ const SHARED_RULES =
   "每条都写清在这个项目现在的人数和用法下它怎么发生，说不出怎么发生的不报，不报风格。" +
   "同一类问题报成一条，写清这一类是什么，并列出改动里所有同类的位置，让作者一次修全。\n" +
   "changes.txt 里「# 测试」一节只看测试是不是真在测它声称测的东西，不逐行挑问题，不因测试代码报挡上线；" +
-  "文件名以 guard- 开头的测试（项目的守卫）、深审路径和工作流里的测试放在「# 正式代码」一节，照常审。\n\n";
+  "文件名以 guard- 开头的测试（项目的守卫）、必审路径和工作流里的测试放在「# 正式代码」一节，照常审。\n\n";
 
 const ANSWER =
   '只返回 JSON：{"findings":[{"level":"挡上线或建议","title":"文件:行号和问题","how":"在这个项目现在的人数和用法下它怎么发生","text":"后果，和同类的其他位置"}]}。没有问题返回 {"findings":[]}。';
@@ -330,10 +322,9 @@ export async function reviewDelivery(
   const current = ledger(pr.body);
   const latestRound = current.rounds.at(-1);
   const headProofs = trustedProofs(options, pr.number, head);
-  let proof: any;
   if (latestRound) {
     const proofs = latestRound.head === head ? headProofs : trustedProofs(options, pr.number, latestRound.head);
-    proof = proofs.get(proofContext(pr.number, latestRound));
+    const proof = proofs.get(proofContext(pr.number, latestRound));
     if (proof?.description !== latestRound.digest || !["pending", "success"].includes(proof.state)) return restore;
     if (proof.state === "pending") await writeProof(options, pr.number, latestRound, "success");
   }
@@ -341,25 +332,26 @@ export async function reviewDelivery(
     if (proof.state === "success" && Number(context.split("/").at(-1)) > (latestRound?.number ?? 0)) return restore;
   }
   const trusted = policy?.trusted_submitters ?? config.review.trusted;
-  if (latestRound && stalled(current)) {
-    // Only a decision made after the second round's findings were recorded can settle them.
-    const decision = declared(bare, main, head, ownerContext(pr.number), trusted, statuses);
-    if (decision && Date.parse(decision.created_at) > Date.parse(proof.created_at)) return unhandled(current);
-    return { blocked: owner(latestRound) };
+  // Rewinding to a commit before the second round isn't a fix: that one is reviewed again in full.
+  const rewound = !!latestRound && stalled(current) && !descends(bare, latestRound.head, head);
+  if (latestRound && stalled(current) && !rewound) {
+    // Two rounds in a row found blocking problems: there is no third. A newer commit with every finding answered goes on.
+    if (latestRound.head === head) return { blocked: AGAIN };
+    return unhandled(current);
   }
   const changed = scope(bare, main, head, config);
-  if (!changed.needsReview)
+  if (!changed.needsReview && !rewound)
     return current.rounds.length || current.unhandled.length ? unhandled(current) : { docsOnly: true };
   const agents = policy?.agents ?? config.review.agents;
   const agent = Object.keys(agents).length ? declaredAgent(bare, main, head, pr.number, trusted, statuses) : null;
-  const required = changed.inDepth || pr.labels.some((label: any) => label.name === "deliver-review");
+  // A rewound branch is never exempt: whatever it now holds, the findings it may bring back get checked.
+  const required = rewound || changed.mustReview || pr.labels.some((label: any) => label.name === "deliver-review");
   const reviewers = selectReview(config, agent, required, policy);
   if (!reviewers.length) return current.unhandled.length ? unhandled(current) : { exempt: agent! };
 
   const signature = reviewSignature(reviewers);
-  const efforts = reviewers.map((reviewer) => depth(reviewer.effort, changed.inDepth));
-  // The signed round also records effective depth. Expanding xhigh on main can change it without a new PR commit.
-  const previous = latestRound && reviewCovers(latestRound, reviewers, efforts) ? latestRound : undefined;
+  const efforts = reviewers.map((reviewer) => reviewer.effort ?? "high");
+  const previous = !rewound && latestRound && reviewCovers(latestRound, reviewers, efforts) ? latestRound : undefined;
   let since: string | undefined;
   if (previous) {
     try {
@@ -373,8 +365,7 @@ export async function reviewDelivery(
   if (!outstanding.needsReview) {
     if (!latestRound?.blocking || current.unhandled.length) return unhandled(current);
     // The very commit the findings were on is never reviewed again: a second look could simply miss them.
-    if (latestRound.head === head)
-      return { blocked: "这个提交审查发现过挡上线的问题，修复或写明理由后推新提交再交付。" };
+    if (latestRound.head === head) return { blocked: AGAIN };
     // Nothing new to read, but blocking findings answered (fixed in docs, or kept with a reason): the next round checks
     // them against the whole change, so writing 处理 alone never lets one through.
     outstanding = changed;
@@ -419,11 +410,16 @@ export async function reviewDelivery(
   }
   await writeProof(options, pr.number, round, "success");
   const blocking = found.filter((finding) => finding.level === "block");
-  if (blocking.length && latestRound?.blocking) return { blocked: owner(round) };
   return blocking.length ? blocking : unhandled(latestLedger);
 }
 
-function owner(round: Round) {
-  // The owner reads this in a notice: what to decide, not how to record it (the review record says that).
-  return `${OWNER}（第 ${round.number} 轮）。请一句话定：放行，还是照审查意见改。`;
+function descends(bare: string, ancestor: string, head: string) {
+  try {
+    git(bare, "merge-base", "--is-ancestor", ancestor, head);
+    return true;
+  } catch {
+    return false; // not an ancestor, or no longer fetched at all
+  }
 }
+
+const AGAIN = "这个提交审查发现过挡上线的问题，修复或写明理由后推新提交再交付。";

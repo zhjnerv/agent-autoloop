@@ -3,7 +3,11 @@
 // a client is told a version number left behind by a release; a slow tool call holds up a ping or another call, or is
 // dropped when the input ends while it's in hand; a U+2028 or U+2029 in a request, which JSON leaves as it is, cuts the
 // line, so the request never gets an answer. An Agent asking through MCP sees only the newest page of runs and can't go
-// back past it.
+// back past it, can't list the finished runs of a single rule, or can't fall back to paging the state when no rule is
+// given. A machine holding only the owner's key is offered the source's emit and tell, and asking for one is taken as
+// the owner's key or ends the server instead of being refused. An answer carrying both a choice and a text of its own,
+// or neither of them, is passed on for the hub to make sense of. A typo in an answer field reaches the hub and the
+// client sees success even though its typed answer was lost.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -16,17 +20,16 @@ import { setup } from "./helpers.ts";
 const home = setup("mcp");
 
 /** The MCP server for real, against a stand-in hub, past its handshake. */
-async function connect(hub: RequestListener) {
+async function connect(
+  hub: RequestListener,
+  keys: Record<string, unknown> = { owner: "owner-key", source: { name: "app", key: "source-key" } },
+) {
   const server = createServer(hub);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   writeFileSync(
     join(home, "config.json"),
-    JSON.stringify({
-      url: `http://127.0.0.1:${(server.address() as any).port}`,
-      owner: "owner-key",
-      source: { name: "app", key: "source-key" },
-    }),
+    JSON.stringify({ url: `http://127.0.0.1:${(server.address() as any).port}`, ...keys }),
   );
   const child = spawn(process.execPath, ["bin/agent-autoloop.ts", "mcp"], {
     cwd: join(import.meta.dirname, ".."),
@@ -53,7 +56,9 @@ async function connect(hub: RequestListener) {
     }
   };
   const close = async () => {
+    child.stdin.end();
     child.kill();
+    await closed.catch(() => {});
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   };
@@ -66,6 +71,58 @@ async function connect(hub: RequestListener) {
   await answered(1);
   return { child, closed, send, answers, answered, close };
 }
+
+test("a machine holding only the owner's key is offered no source tool, and asking for one is refused", async () => {
+  const calls: string[] = [];
+  const mcp = await connect(
+    (req, res) => {
+      calls.push(req.url!);
+      res.end(JSON.stringify({ ok: true }));
+    },
+    { owner: "owner-key" },
+  );
+  try {
+    mcp.send({ id: 2, method: "tools/list" });
+    const offered: string[] = (await mcp.answered(2)).result.tools.map((tool: any) => tool.name);
+    assert.ok(offered.includes("answer"), "the owner's own tools are there");
+    assert.deepEqual(
+      offered.filter((name) => ["emit", "tell"].includes(name)),
+      [],
+      "the source's tools aren't offered where there's no source key",
+    );
+    mcp.send({ id: 3, method: "tools/call", params: { name: "emit", arguments: { id: "a", type: "one" } } });
+    assert.equal((await mcp.answered(3)).error.code, -32602, "the source's tool isn't taken for the owner's");
+    mcp.send({ id: 4, method: "ping" });
+    assert.deepEqual((await mcp.answered(4)).result, {}, "and the server is still answering");
+    assert.deepEqual(calls, [], "nothing reached the hub");
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("answer refuses an undeclared field before the call reaches the hub", async () => {
+  const calls: string[] = [];
+  const mcp = await connect((req, res) => {
+    calls.push(req.url!);
+    res.end(JSON.stringify({ ok: true }));
+  });
+  try {
+    mcp.send({
+      id: 2,
+      method: "tools/call",
+      params: { name: "answer", arguments: { card: 3, choice: 1, txt: "我写的回答" } },
+    });
+    assert.equal((await mcp.answered(2)).error?.code, -32602);
+    assert.deepEqual(calls, []);
+    mcp.send({ id: 3, method: "ping" });
+    assert.deepEqual((await mcp.answered(3)).result, {});
+    mcp.send({ id: 4, method: "tools/call", params: { name: "answer", arguments: { card: 3, choice: 1 } } });
+    assert.equal((await mcp.answered(4)).result.isError, undefined);
+    assert.deepEqual(calls, ["/v1/cards/3/answer"]);
+  } finally {
+    await mcp.close();
+  }
+});
 
 test("MCP stdio initializes and exposes only the typed hub operations", async () => {
   const calls: any[] = [];
@@ -131,7 +188,7 @@ test("MCP stdio initializes and exposes only the typed hub operations", async ()
   );
   const get = (id: number) => responses.find((r) => r.id === id);
   assert.equal(get(1).result.protocolVersion, "2025-11-25");
-  for (const name of ["answer", "pause", "resume", "run", "replay"])
+  for (const name of ["answer", "pause", "resume", "run", "replay", "runs"])
     assert.ok(get(2).result.tools.some((t: any) => t.name === name));
   assert.equal(get(3).result.isError, undefined);
   assert.equal(get(4).error.code, -32602);
@@ -149,16 +206,36 @@ test("MCP stdio initializes and exposes only the typed hub operations", async ()
   ]);
 });
 
-test("status goes back a page of runs when given before", async () => {
+test("status goes back a page of runs when given before; runs lists finished runs by rule, or pages state", async () => {
+  const finished = { id: 40, rule: "巡检", state: "done" };
   const urls: string[] = [];
   const mcp = await connect((req, res) => {
     urls.push(req.url!);
-    res.end(JSON.stringify({ ok: true }));
+    res.end(
+      JSON.stringify({
+        now: "2026-11-10T02:00:00.000Z",
+        timezone: "Asia/Shanghai",
+        runs: [finished],
+        hasMore: false,
+        nextBefore: null,
+      }),
+    );
   });
-  mcp.send({ id: 2, method: "tools/call", params: { name: "status", arguments: { before: 41 } } });
-  assert.equal((await mcp.answered(2)).result.isError, undefined);
-  await mcp.close();
-  assert.deepEqual(urls, ["/v1/state?before=41"]);
+  try {
+    mcp.send({ id: 2, method: "tools/call", params: { name: "status", arguments: { before: 41 } } });
+    assert.equal((await mcp.answered(2)).result.isError, undefined);
+    mcp.send({ id: 3, method: "tools/call", params: { name: "runs", arguments: { rule: "巡检", before: 41 } } });
+    const byRule = (await mcp.answered(3)).result;
+    assert.equal(byRule.isError, undefined);
+    assert.deepEqual(JSON.parse(byRule.content[0].text), { runs: [finished], before: null });
+    mcp.send({ id: 4, method: "tools/call", params: { name: "runs", arguments: {} } });
+    const paged = (await mcp.answered(4)).result;
+    assert.equal(paged.isError, undefined);
+    assert.deepEqual(JSON.parse(paged.content[0].text), { runs: [finished], before: null });
+    assert.deepEqual(urls, ["/v1/state?before=41", "/v1/runs?rule=%E5%B7%A1%E6%A3%80&before=41", "/v1/state"]);
+  } finally {
+    await mcp.close();
+  }
 });
 
 test("U+2028 and U+2029 in a request are part of the line", async () => {
@@ -199,6 +276,34 @@ test("a slow tool call holds up neither a ping nor another call, and is still an
     assert.equal(mcp.child.exitCode, 0);
   } finally {
     release();
+    await mcp.close();
+  }
+});
+
+test("an answer carrying both a choice and its own text, or neither, never reaches the hub", async () => {
+  const calls: [string, string][] = [];
+  const mcp = await connect(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push([req.url!, body]);
+    res.end(JSON.stringify({ ok: true }));
+  });
+  try {
+    const both = { card: 7, choice: 0, text: "看过了" };
+    mcp.send({ id: 2, method: "tools/call", params: { name: "answer", arguments: both } });
+    assert.equal((await mcp.answered(2)).error?.code, -32602, "a choice and its own text is two answers at once");
+    mcp.send({ id: 3, method: "tools/call", params: { name: "answer", arguments: { card: 7 } } });
+    assert.equal((await mcp.answered(3)).error?.code, -32602, "and neither of them is no answer");
+    assert.deepEqual(calls, [], "neither was taken for an answer and sent on");
+    mcp.send({ id: 4, method: "tools/call", params: { name: "answer", arguments: { card: 7, choice: 0 } } });
+    assert.equal((await mcp.answered(4)).result.isError, undefined, "the first option is a choice, not an absent one");
+    mcp.send({ id: 5, method: "tools/call", params: { name: "answer", arguments: { card: 7, text: "看过了" } } });
+    assert.equal((await mcp.answered(5)).result.isError, undefined, "and a text of its own is the other answer");
+    assert.deepEqual(calls, [
+      ["/v1/cards/7/answer", JSON.stringify({ choice: 0 })],
+      ["/v1/cards/7/answer", JSON.stringify({ text: "看过了" })],
+    ]);
+  } finally {
     await mcp.close();
   }
 });

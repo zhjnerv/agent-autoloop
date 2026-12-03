@@ -2,9 +2,11 @@
 // same commit or ignores a finding, a new commit is reviewed with the whole branch, a forged description grants a review,
 // an expanded deep-review path reuses an ordinary review, a suggestion holds the change back or needs a 处理 line, a
 // clean sync lets an unfixed blocking finding through, the round after a blocking one looks for new edge cases instead
-// of checking that finding, a third round runs instead of waiting for the owner, an owner decision written by an
-// untrusted account or before the second round's findings counts, a whole-branch review forgets the last round's findings, and a reviewer renamed by the policy (an agent's deep reviewer, or the default raised to the
-// same depth) reviews the whole branch again.
+// of checking that finding, a third round runs after two blocking ones, the commit the second round's findings were on
+// goes through, a newer commit waits on someone instead of going on once its findings are answered, a whole-branch review forgets the last round's findings, and a reviewer renamed by the policy (an agent's deep reviewer, or the default raised to the
+// same depth) reviews the whole branch again; a reviewer that names no model runs one model and has its round recorded
+// under another, so the next round credits a review that never ran. A final heading without a newline swallows the
+// first review round.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,8 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { settings } from "../plugins/delivery/project.ts";
-import { readSharedPolicy, reviewDelivery, selectReview } from "../plugins/delivery/review.ts";
-import { reviewCovers } from "../plugins/delivery/review-policy.ts";
+import { readSharedPolicy, reviewDelivery, selectReview, codexCommand } from "../plugins/delivery/review.ts";
+import { reviewCovers, reviewSignature } from "../plugins/delivery/review-policy.ts";
 import { ledger, renderRound } from "../plugins/delivery/review-ledger.ts";
 
 test("a shared policy is read from main and can ask the same reviewer twice", async () => {
@@ -41,7 +43,7 @@ test("a shared policy is read from main and can ask the same reviewer twice", as
   );
 });
 
-test("the description holds the review across retries; only blocking findings return the change, and two rounds hand it to the owner", async () => {
+test("the description holds the review across retries; only blocking findings return the change, and after two rounds a newer answered commit goes on unreviewed", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-autoloop-ledger-"));
   try {
     const repo = join(root, "repo");
@@ -138,37 +140,34 @@ console.log(JSON.stringify({findings}));
     // Round 2 only checks the blocking finding against the final change since round 1.
     commit("feature.txt", "bad change\n");
     pr.head.sha = commit("fix.txt", "still bad change\n");
-    // One round isn't the owner's to settle: a decision written now doesn't skip the check.
-    const early = pr.head.sha;
-    states.set(early, [
-      { context: "delivery-owner/7", state: "success", description: "放行", creator: { id: 1 }, created_at: at() },
-    ]);
     assert.deepEqual(await run(true), { changed: true });
-    assert.match(((await run()) as { blocked: string }).blocked, /两轮.*负责人/);
+    assert.equal(((await run()) as unknown[]).length, 1);
     const second = rounds()[1];
     assert.doesNotMatch(second.diff, /^\+bad change/m);
     assert.match(second.diff, /still bad change/);
     assert.match(second.prompt, /这一轮核对/);
     assert.match(second.prompt, /有问题/);
-    assert.match(pr.body, /第 2 轮[^\n]+挡上线 1 条，建议 0 条。\n\n已经审了两轮/);
+    assert.match(pr.body, /第 2 轮[^\n]+挡上线 1 条，建议 0 条。\n\n已经审了两轮[^\n]+不再审第三轮/);
+    assert.doesNotMatch(pr.body, /负责人|delivery-owner/);
 
-    // A decision written before the second round didn't see its findings.
-    pr.body = pr.body.replace(/处理：$/m, "处理：等负责人");
-    assert.match(((await run()) as { blocked: string }).blocked, /两轮.*负责人/);
+    // No third round and no one to ask: the commit the findings were on still never goes through.
+    pr.body = pr.body.replace(/处理：$/m, "处理：改了");
+    assert.match(((await run()) as { blocked: string }).blocked, /推新提交/);
 
-    // No third round: a new commit waits for the owner, whose decision only counts from a trusted account.
+    // Going back to a commit from before the second round is no fix: it is reviewed again in full.
+    const secondHead = pr.head.sha;
+    pr.head.sha = execFileSync("git", ["rev-parse", `${secondHead}~2`], { cwd: repo, encoding: "utf8" }).trim();
+    assert.deepEqual(await run(true), { changed: true });
+    // Nor is going back to something that would otherwise need no review at all.
+    pr.head.sha = main;
+    assert.deepEqual(await run(true), { changed: true });
+    pr.head.sha = secondHead;
+
+    // A newer commit goes on once every finding is answered, without another review.
     pr.head.sha = commit("later.txt", "another try\n");
-    assert.match(((await run()) as { blocked: string }).blocked, /两轮.*负责人/);
-    const owner = (id: number) => ({
-      context: "delivery-owner/7",
-      state: "success",
-      description: "放行",
-      creator: { id },
-      created_at: at(),
-    });
-    states.set(pr.head.sha, [owner(2), ...(states.get(pr.head.sha) ?? [])]);
-    assert.match(((await run()) as { blocked: string }).blocked, /两轮.*负责人/);
-    states.set(pr.head.sha, [owner(1), ...(states.get(pr.head.sha) ?? [])]);
+    pr.body = pr.body.replace(/处理：改了$/m, "处理：");
+    assert.match(((await run()) as { blocked: string }).blocked, /第 2 条还没有处理/);
+    pr.body = pr.body.replace(/处理：$/m, "处理：改了");
     assert.deepEqual(await run(true), []);
     assert.deepEqual(await run(), []);
     assert.equal(rounds().length, 2);
@@ -240,25 +239,36 @@ console.log(JSON.stringify({findings}));
     assert.match(rounds()[1].diff, /second/);
     assert.doesNotMatch(rounds()[1].diff, /first/);
     assert.doesNotMatch(rounds()[1].prompt, /这一轮核对/);
-    // A new depth reviews the whole branch afresh, and still with the finding the last round left.
+    // A new reviewer reviews the whole branch afresh, and still with the finding the last round left.
     pr.body = pr.body.replace("处理：", "处理：改了");
     pr.head.sha = commit("third.txt", "third\n");
-    const expandedDepth = { ...config, review: { ...config.review, xhigh: ["feature.txt"] } };
-    assert.deepEqual(await run(true, expandedDepth), { changed: true });
-    await run(false, expandedDepth);
+    const another = { ...config, review: { ...config.review, command: [...config.review.command!, "another"] } };
+    assert.deepEqual(await run(true, another), { changed: true });
+    await run(false, another);
     assert.match(rounds()[2].diff, /first/);
     assert.match(rounds()[2].prompt, /登录没校验/);
-    assert.match(pr.body, /第 3 轮（[^\n]+，xhigh，审到 /);
+    assert.match(pr.body, /第 3 轮（[^\n]+，审到 /);
+    // A path the project always reviews does not change the depth: nothing new to read, nothing new to run.
+    const always = { ...another, review: { ...another.review, xhigh: ["feature.txt"] } };
+    assert.notDeepEqual(await run(true, always), { changed: true });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
+test("a reviewer that names no model runs the one its round is credited with", () => {
+  const argv = codexCommand("/tmp/snapshot/output.json", "high");
+  const ran = argv[argv.indexOf("-m") + 1]!;
+  const plain = [{ name: "codex" }];
+  const round = { signature: reviewSignature(plain), effort: "high" };
+  assert.equal(round.signature, `codex/${ran}`, "the round records the model that ran");
+  assert.ok(reviewCovers(round, plain, ["high"]));
+});
 test("a round keeps its credit when the same model reviewed at the same depth, whatever the policy named it", () => {
   const deep = { name: "codex-deep", model: "gpt-6.2-sol", effort: "xhigh" };
   const plain = { name: "codex", model: "gpt-6.2-sol", effort: "high" };
-  // An agent's deep reviewer, then nobody declared: the default reviewer raised to xhigh by a deep-review path.
-  assert.ok(reviewCovers({ signature: "codex-deep/gpt-6.2-sol@xhigh", effort: "xhigh" }, [plain], ["xhigh"]));
+  // The same model at the same depth under another name.
+  assert.ok(reviewCovers({ signature: "codex/gpt-6.2-sol@xhigh", effort: "xhigh" }, [deep], ["xhigh"]));
   assert.ok(reviewCovers({ signature: "codex/gpt-6.2-sol", effort: "xhigh" }, [deep], ["xhigh"]));
   assert.ok(!reviewCovers({ signature: "codex/gpt-6.2-sol", effort: "high" }, [plain], ["xhigh"]));
   assert.ok(
@@ -282,6 +292,13 @@ test("a finding written over several lines stays one finding inside the review r
   assert.equal(record.rounds.length, 1);
   assert.equal(record.rounds[0].blocking, 1);
   assert.deepEqual(record.unhandled, [1]);
+});
+
+test("the first review fills an empty heading at the end of the pull request description", () => {
+  const initial = ledger("## 作者写的说明\n原文\n\n## Codex 审查");
+  const body = initial.append(renderRound(initial, "codex/m", ["high"], "a".repeat(40), []));
+  assert.equal(body.match(/^## Codex 审查$/gm)?.length, 1);
+  assert.equal(ledger(body).rounds[0]?.number, 1);
 });
 
 test("answering a blocking finding with 不改 and only a docs commit has the next round check it against the whole change", async () => {
@@ -339,7 +356,7 @@ console.log(JSON.stringify({findings}));
     assert.equal(((await run()) as unknown[]).length, 1);
     pr.body = pr.body.replace("处理：", "处理：不改，理由见文档");
     pr.head.sha = commit("docs/why.md", "为什么不改\n");
-    assert.match(((await run()) as { blocked: string }).blocked, /两轮.*负责人/);
+    assert.equal(((await run()) as unknown[]).length, 1);
     const second = readFileSync(reviewed, "utf8")
       .trim()
       .split("\n")

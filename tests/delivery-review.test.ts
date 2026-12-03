@@ -1,18 +1,19 @@
 // Failure modes: empty/failed reviews pass; findings are unhandled but attested; Codex reads developer
 // config or memories, writes files, sees credentials, or executes a PR's programs/settings. Review receives a text snapshot;
+// a branch's own diff filter or external diff program runs while its changes are read for review;
 // what an octopus merge brings never reaches the reviewer, so it passes unseen; Git escapes a Chinese path so it matches no
 // pattern; a root file named like a commit is taken for one and the review can't finish; a Windows npm shim cannot start the reviewer; a failed reviewer's
 // reason starts half way through a character.
-// Reviewers by agent: an agent's exemption passes a path reviewed in depth, or a review asked for by label; a change nobody
+// Reviewers by agent: an agent's exemption passes a path the project always reviews, or a review asked for by label; a change nobody
 // declared, or declared by an account the project doesn't trust or for another PR, takes a listed agent's reviewer; a new
 // commit or a conflict resolved by hand keeps the declaration of the commit before it, while a clean sync with main loses it;
 // the model and depth set for a reviewer never reach Codex; a declaration its account took back still counts; a path Git
-// prints in quotes matches no pattern, so an exempt agent's change to a path reviewed in depth merges unreviewed.
+// prints in quotes matches no pattern, so an exempt agent's change to a path the project always reviews merges unreviewed.
 // Final change: code written and taken back on the branch, or brought by a sync with main, reaches the reviewer; tests
 // aren't set apart from the code they test, or a project's guard tests are read as lightly as other tests.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseReview, codexCommand, declaredAgent, depth, reviewDelivery } from "../plugins/delivery/review.ts";
+import { parseReview, codexCommand, declaredAgent, reviewDelivery } from "../plugins/delivery/review.ts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -171,6 +172,24 @@ function project(review: (stand: (name: string) => string[]) => object = () => (
     [Symbol.dispose]: () => rmSync(root, { recursive: true, force: true }),
   };
 }
+test("a branch's own diff filter and external diff never run while its changes are read", async () => {
+  using p = project();
+  const ran = (name: string) => join(p.repo, "..", name);
+  const script = join(p.repo, "..", "filter.mjs");
+  writeFileSync(script, "import fs from 'node:fs';fs.writeFileSync(process.argv[2],'ran');\n");
+  const command = (name: string) => `"${process.execPath}" "${script}" "${ran(name)}"`;
+  // Both drivers run a program of this machine's own making, once a path in the branch names them.
+  p.git("config", "diff.evil.textconv", command("textconv"));
+  p.git("config", "diff.external", command("external"));
+  p.write(".gitattributes", "*.md diff=evil\n");
+  p.write("notes.md", "words only the branch wrote\n");
+  const head = p.commit();
+  assert.deepEqual(await p.review(head), []);
+  assert.ok(p.reviewed(), "the reviewer read the change");
+  assert.ok(!existsSync(ran("textconv")), "the branch's textconv driver never ran");
+  assert.ok(!existsSync(ran("external")), "the branch's external diff never ran");
+  assert.match(p.changes(), /words only the branch wrote/);
+});
 test("a branch with an octopus merge is reported, not reviewed without what the merge brought", async () => {
   using p = project();
   for (const name of ["one", "two"]) {
@@ -303,14 +322,10 @@ test("a change goes to the reviewer listed for its agent; one nobody declared or
   await q.review(q.commit());
   assert.ok(q.reviewed() && !q.reviewed("for-claude"));
 });
-test("the model and depth set for a reviewer reach Codex, and a path reviewed in depth raises the depth", () => {
+test("the model and depth set for a reviewer reach Codex", () => {
   const argv = codexCommand("/tmp/snapshot/output.json", "xhigh", "another-model");
   assert.equal(argv[argv.indexOf("-m") + 1], "another-model");
   assert.ok(argv.includes('model_reasoning_effort="xhigh"'));
-  assert.equal(depth(undefined, false), "high");
-  assert.equal(depth("medium", false), "medium");
-  assert.equal(depth("medium", true), "xhigh");
-  assert.equal(depth("max", true), "max");
 });
 test("only a trusted account's declaration for this PR names the agent, on this commit or the one a clean sync with main left it on", () => {
   using p = project();

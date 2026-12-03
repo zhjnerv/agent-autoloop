@@ -2,9 +2,10 @@
 // run of the real osascript swaps the notification for a line that only prints. Failure cases: what an Agent wrote in a card's
 // title runs as AppleScript, or a title starting with a dash is read as an option (osascript runs what follows -e as script);
 // an update to a card notifies again; a computer with no way to notify, a notifier that fails or a title that can't be passed
-// to a program stops the channel, or isn't reported; a slow notifier freezes the hub, which shares its process; init doesn't
-// set the channel up in both files, or changes a rules file already there; doctor says there's no channel when there is one,
-// or that one reaches you when none does, or says nothing of a channel where anyone can answer.
+// to a program stops the channel, or isn't reported; a desktop that appears after the channel started is never noticed; a
+// slow notifier freezes the hub, which shares its process; init doesn't set the channel up in both files, or changes a
+// rules file already there; doctor says there's no channel when there is one, or that one reaches you when none does, or
+// says nothing of a channel where anyone can answer.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -81,13 +82,15 @@ function standIns(body = "") {
   };
 }
 
-async function deliver(cards: Card[]) {
+async function deliver(cards: Card[], beforeCard: (index: number) => void = () => {}) {
   const stop = new AbortController();
   const queue = [...cards];
+  let index = 0;
   const reports: unknown[][] = [];
   const logged: string[] = [];
   const hub = {
     async nextCard() {
+      beforeCard(index++);
       if (queue.length) return { card: queue.shift()! };
       stop.abort();
       return { card: null };
@@ -183,6 +186,31 @@ test("without a graphical session it quietly skips notification and keeps consum
   ]);
   assert.deepEqual(logged, []);
 });
+
+test(
+  "a graphical session that appears later receives the next notification",
+  { skip: process.platform === "win32" },
+  async () => {
+    const fake = standIns();
+    const ready = join(dir, "desktop-ready");
+    if (process.platform === "darwin") {
+      writeFileSync(join(process.env.PATH!, "launchctl"), `#!/bin/sh\ntest -e "${ready}"\n`, { mode: 0o755 });
+    } else {
+      delete process.env.DISPLAY;
+      delete process.env.WAYLAND_DISPLAY;
+    }
+    const { reports } = await deliver([base, { ...base, id: 6 }], (index) => {
+      if (index !== 1) return;
+      if (process.platform === "darwin") writeFileSync(ready, "");
+      else process.env.DISPLAY = ":99";
+    });
+    assert.equal(fake.calls().length, 1);
+    assert.deepEqual(reports, [
+      ["delivered", 5, 1, "skipped-5"],
+      ["delivered", 6, 1, "shown-6"],
+    ]);
+  },
+);
 
 test("a notifier that fails is reported as not sent", async () => {
   standIns("exit 1");

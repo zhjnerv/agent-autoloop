@@ -6,7 +6,7 @@
 // reuses its scratch folder and fails because the origin already exists; closing a labelled PR leaves its status pending;
 // a restarted check that still has no jobs is counted as an execution error instead of returned with its cause and notice;
 // syncing main before a restart saves that restart under the old head, so the next round restarts the same check again;
-// an owner's decision written by anyone lets a commit with findings through; a suggestion returns the change; a full check
+// answering a finding without a new commit lets the commit with findings through; a suggestion returns the change; a full check
 // that is still running when the round's half hour is up uses up one of the five tries, so a slow check is returned.
 // Nothing here reaches GitHub: `gh` is a stand-in first on PATH, and the Git remote is a local folder.
 import assert from "node:assert/strict";
@@ -525,20 +525,7 @@ test("a failed round in between does not open a commit with findings to another 
   assert.equal(timesReviewed(), 1);
   assert.equal(lastStatus("my-review").state, "failure");
   assert.match(third, /第 1 条还没有处理/);
-  // An owner's decision on the commit sends it back to the review, which checks who wrote it; one round of findings
-  // isn't the owner's to decide, so it still waits for a fix.
-  writeFileSync(
-    statuses,
-    readFileSync(statuses, "utf8") +
-      JSON.stringify({
-        sha: code,
-        creator: { id: 7 },
-        context: "delivery-owner/8",
-        state: "success",
-        description: "放行",
-      }) +
-      "\n",
-  );
+  // Answering the finding without a new commit still waits for a fix.
   const written = JSON.parse(readFileSync(bodies, "utf8"));
   const key = "repos/example/app/pulls/8";
   writeFileSync(bodies, JSON.stringify({ ...written, [key]: written[key].replace("处理：", "处理：不改") }));

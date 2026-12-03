@@ -36,6 +36,26 @@ jobs:
       - if: github.event_name != 'pull_request'
         run: npm test
       - run: npm run test:deep
+  # The same two checks on Windows. They were Linux-only because the
+  # mutation copy made a directory symlink, which a Windows account is not always allowed to make (#430 links it with a
+  # junction instead). `npm test` stays out of this one: the rest of the suite needs POSIX shell fixtures, and
+  # `check.yml` already runs the Windows counterpart of it on every pull request.
+  deep-windows:
+    runs-on: windows-latest
+    # Measured on the runner, not here: the kills take 402 s and each mutation run about 30 s there, so the 30 minutes
+    # `deep` gets would leave the last mutations fighting the clock.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run test:deep
   # The install says Node 24 or newer, and every other check runs on 24.
   newest-node:
     strategy:

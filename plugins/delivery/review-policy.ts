@@ -81,8 +81,8 @@ const commandPlan = (command: string[]) =>
 
 /**
  * Whether a recorded round already did the review these reviewers would do now. A round's credit is what ran (each
- * reviewer's command, or its model at the depth it ran), not what the policy called it: an agent's deep reviewer and
- * the default reviewer raised to the same depth by a deep-review path are the same review.
+ * reviewer's command, or its model at the depth it ran), not what the policy called it: two reviewers with the
+ * same model and depth under different names are the same review.
  */
 export function reviewCovers(
   round: { signature: string; effort: string },

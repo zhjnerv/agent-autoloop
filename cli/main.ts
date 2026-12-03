@@ -633,10 +633,10 @@ async function runNow(args: string[]) {
 }
 
 async function doctor() {
-  let bad = 0;
+  // Set as each failure is printed, not once at the end: the run stops early when there's no config yet.
   const say = (ok: boolean, words: string) => {
     console.log(`${ok ? "●" : "○"} ${words}`);
-    if (!ok) bad += 1;
+    if (!ok) process.exitCode = 1;
   };
   say(Number(process.versions.node.split(".")[0]) >= 24, `Node ${process.versions.node}`);
   if (!existsSync(CONFIG_FILE)) return say(false, "还没装好：运行 agent-autoloop init");
@@ -659,7 +659,9 @@ async function doctor() {
   else if (systemUnit()) say(true, "系统级服务在跑");
   else say(false, "系统服务没在跑：agent-autoloop service install");
   try {
-    const health = await (await fetch(`${config.url}/healthz`, { signal: AbortSignal.timeout(5000) })).json();
+    const health = await (
+      await fetch(`${config.url.replace(/\/$/, "")}/healthz`, { signal: AbortSignal.timeout(5000) })
+    ).json();
     say(health.ok === true, `中台 ${config.url}（${String(health.commit).slice(0, 12)}）`);
   } catch (error) {
     say(false, `连不上中台 ${config.url}：${(error as any).cause?.code ?? (error as Error).message}`);
@@ -699,7 +701,6 @@ async function doctor() {
       say(false, `读不到中台状态：${(error as Error).message}`);
     }
   }
-  if (bad) process.exit(1);
 }
 
 /** Only reads the file: checking a draft must not open the hub's database or load the draft into it. */

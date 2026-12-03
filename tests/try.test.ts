@@ -1,6 +1,7 @@
 // `try` against a real hub, from `init` on. Failure cases: a failure from before this try is reported as this try's, or
 // not said at all so it looks as if nothing is going on; a failure of a run that was already waiting isn't reported; a
-// question still open from before is missed because no new card comes for it, so try waits out its five minutes.
+// question still open from before is missed because no new card comes for it, so try waits out its five minutes. A run
+// that is queued but has never been tried is announced as one that failed before, with a retry time that isn't coming.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { attemptsOf, newFailure } from "../cli/try.ts";
+import { attemptsOf, newFailure, waitingRetry } from "../cli/try.ts";
 
 const bin = join(import.meta.dirname, "..", "bin", "agent-autoloop.ts");
 const fence = "```";
@@ -132,4 +133,6 @@ test("only a failure since this try started counts", () => {
   assert.equal(newFailure([run(3, 0)], before), undefined, "not tried yet");
   assert.equal(newFailure([run(4, 1, { state: "claimed" })], before), undefined, "going again");
   assert.equal(newFailure([run(5, 1, { rule: "别的" })], before), undefined, "another rule");
+  assert.equal(waitingRetry([run(6, 1)])?.id, 6, "it did fail before, so it waits for the retry");
+  assert.equal(waitingRetry([run(7, 0)]), undefined, "queued but never tried: nothing has failed yet");
 });

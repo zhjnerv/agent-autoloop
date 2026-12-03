@@ -6,7 +6,7 @@ const ROUND = /^第 (\d+) 轮（([^）\n]+)，([a-z]+(?: \+ [a-z]+)*)，审到 (
 const ITEM = /^(\d+)\. /;
 
 function section(body: string) {
-  return /^## Codex 审查\n([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(body);
+  return /^## Codex 审查(?:\n|$(?![\s\S]))([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(body);
 }
 
 export function ledger(description: string | null | undefined) {
@@ -69,7 +69,7 @@ export function ledger(description: string | null | undefined) {
 export const stalled = (current: ReturnType<typeof ledger>) =>
   current.rounds.length >= 2 && current.rounds.slice(-2).every((round) => round.blocking > 0);
 
-export const OWNER = "已经审了两轮仍有挡上线的问题，不再自动审第三轮，交给负责人定";
+const CAPPED = "已经审了两轮仍有挡上线的问题，不再审第三轮";
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -87,9 +87,7 @@ export function renderRound(
   return [
     `${header}挡上线 ${blocking.length} 条，建议 ${suggestions.length} 条。`,
     ...(blocking.length && current.rounds.at(-1)?.blocking
-      ? [
-          `\n${OWNER}：放行就在每条“处理：”后写上负责人的原话，由可信账号在提交上写 \`delivery-owner/<PR 编号>\` 状态后重交；不放行就照负责人说的改。`,
-        ]
+      ? [`\n${CAPPED}：每条修好或在“处理：”后写明不改的理由，推新提交重交，检查通过就合并上线。`]
       : []),
     ...blocking.map(({ title, how, text }, index) => {
       const body = `怎么发生：${how}\n${text}`

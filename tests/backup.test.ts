@@ -214,7 +214,9 @@ test("a restore refuses while anything has the database open, and only then", as
        const db = new DatabaseSync(${JSON.stringify(join(target, "hub.db"))});
        db.exec("PRAGMA journal_mode=WAL; INSERT INTO facts VALUES (3);");
        console.log("open");
-       setInterval(() => {}, 1000);`,
+       // The callback keeps db reachable: a connection nothing refers to is closed when it is collected, and the
+       // database then has no holder at all.
+       setInterval(() => db, 1000);`,
     ],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
