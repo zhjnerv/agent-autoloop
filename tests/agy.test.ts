@@ -2,8 +2,10 @@
 // waiting result is accepted; cumulative session totals or repeated step updates overcharge the current run; permission
 // modes silently broaden access, and a login status check invokes a model or leaks configuration.
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -134,22 +136,31 @@ test("a later incomplete or failed turn cannot reuse an earlier result", () => {
 });
 
 test("doctor checks the configured CLI model command without starting a model or printing authentication output", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "agent-autoloop-agy-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const program = join(dir, "agy");
-  const write = (status: string) => {
-    writeFileSync(
+  const program = join(tmpdir(), process.platform === "win32" ? "agy.exe" : "agy");
+  let status = "SUCCESS";
+  const execute = t.mock.method(childProcess, "execFileSync", () =>
+    JSON.stringify({
+      status,
+      command: { name: "model", data: { id: "example-model" } },
+      response: "DO_NOT_LOG_CONFIG",
+    }),
+  );
+  syncBuiltinESMExports();
+  try {
+    assert.equal(agy.check!(program), null);
+    assert.deepEqual(execute.mock.calls[0].arguments, [
       program,
-      `#!/bin/sh\n[ "$*" = "--output-format=json --print=/model" ] || exit 7\nprintf '%s\\n' '${JSON.stringify({ status, command: { name: "model", data: { id: "example-model" } }, response: "DO_NOT_LOG_CONFIG" })}'\n`,
-    );
-    chmodSync(program, 0o755);
-  };
-  write("SUCCESS");
-  assert.equal(agy.check!(program), null);
-  write("ERROR");
-  const error = agy.check!(program);
-  assert.ok(error);
-  assert.ok(!error.includes("DO_NOT_LOG_CONFIG"));
+      ["--output-format=json", "--print=/model"],
+      { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] },
+    ]);
+    status = "ERROR";
+    const error = agy.check!(program);
+    assert.ok(error);
+    assert.ok(!error.includes("DO_NOT_LOG_CONFIG"));
+  } finally {
+    execute.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("the installed agent plugin imports without the source checkout's host and worker directories", (t) => {

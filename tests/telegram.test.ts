@@ -77,20 +77,29 @@ async function fixture(t: TestContext) {
       return { changed: true };
     },
   };
+  const connections = new Set<Awaited<ReturnType<typeof connect>>>();
   const options = {
     envFile,
     stateFile: join(directory, "state.sqlite"),
     testApiBase: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
   };
   const context: ChannelContext = { hub, options, log: (line) => lines.push(line), signal: stop.signal };
-  t.after(() => {
+  t.after(async () => {
     stop.abort();
+    for (const connection of connections) connection.close();
     server.closeAllConnections();
-    server.close();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
     rmSync(directory, { recursive: true, force: true });
   });
   return {
     context,
+    connect: async () => {
+      const connection = await connect(context);
+      connections.add(connection);
+      return connection;
+    },
     calls,
     delivered,
     answers,
@@ -118,7 +127,7 @@ function click(id: number, overrides: any = {}) {
 
 test("a card sends plain words and buttons, and a settled card edits the same message", async (t) => {
   const f = await fixture(t),
-    c = await connect(f.context);
+    c = await f.connect();
   t.after(() => c.close());
   await c.send(card);
   const sent = f.calls.find((x) => x.method === "sendMessage")!.body;
@@ -139,7 +148,7 @@ test("a card sends plain words and buttons, and a settled card edits the same me
 
 test("a lost hub delivery report survives restart without sending a second message", async (t) => {
   const f = await fixture(t);
-  let c = await connect(f.context);
+  let c = await f.connect();
   const delivered = f.context.hub.delivered;
   f.context.hub.delivered = async () => {
     throw new Error("hub disconnected");
@@ -152,7 +161,7 @@ test("a lost hub delivery report survives restart without sending a second messa
       ? { ok: false, error_code: 400, description: "Bad Request: message is not modified" }
       : undefined,
   );
-  c = await connect(f.context);
+  c = await f.connect();
   t.after(() => c.close());
   await c.send(card);
   assert.equal(f.calls.filter((x) => x.method === "sendMessage").length, 1);
@@ -161,10 +170,10 @@ test("a lost hub delivery report survives restart without sending a second messa
 
 test("only the configured owner on the original private message can answer; replayed updates are skipped", async (t) => {
   const f = await fixture(t);
-  let c = await connect(f.context);
+  let c = await f.connect();
   await c.send(card);
   c.close();
-  c = await connect(f.context);
+  c = await f.connect();
   t.after(() => c.close());
   const updates = [
     click(1, { from: { id: 43 } }),
@@ -184,7 +193,7 @@ test("only the configured owner on the original private message can answer; repl
 
 test("a failed answer does not acknowledge updates, and an expired callback acknowledgment cannot lose a committed answer", async (t) => {
   const f = await fixture(t);
-  let c = await connect(f.context);
+  let c = await f.connect();
   await c.send(card);
   const answer = f.context.hub.answer;
   f.context.hub.answer = async () => {
@@ -194,7 +203,7 @@ test("a failed answer does not acknowledge updates, and an expired callback ackn
   await assert.rejects(c.poll(0), /hub unreachable/);
   c.close();
   f.context.hub.answer = answer;
-  c = await connect(f.context);
+  c = await f.connect();
   t.after(() => c.close());
   f.on((method) =>
     method === "getUpdates"
@@ -213,7 +222,7 @@ test("a failed answer does not acknowledge updates, and an expired callback ackn
 
 test("text replies need the same owner and a recorded bot message; ordinary chat never becomes an answer", async (t) => {
   const f = await fixture(t),
-    c = await connect(f.context);
+    c = await f.connect();
   t.after(() => c.close());
   await c.send(card);
   const reply = { message_id: 70, from: { id: 123, is_bot: true }, chat: { id: 42, type: "private" } };
@@ -237,7 +246,7 @@ test("text replies need the same owner and a recorded bot message; ordinary chat
 
 test("a callback waits for the initial delivery report instead of losing an early click", async (t) => {
   const f = await fixture(t),
-    c = await connect(f.context);
+    c = await f.connect();
   t.after(() => c.close());
   const report = f.context.hub.delivered;
   f.context.hub.delivered = async () => {
@@ -255,7 +264,7 @@ test("a callback waits for the initial delivery report instead of losing an earl
 
 test("rate limits delay the next request and API errors redact the token", async (t) => {
   const f = await fixture(t),
-    c = await connect(f.context);
+    c = await f.connect();
   t.after(() => c.close());
   f.on((method) =>
     method === "sendMessage"
@@ -272,7 +281,7 @@ test("rate limits delay the next request and API errors redact the token", async
 
 test("a changed bot or chat cannot reuse another identity's saved messages, and a webhook is never removed", async (t) => {
   const f = await fixture(t);
-  const c = await connect(f.context);
+  const c = await f.connect();
   c.close();
   writeFileSync(f.envFile, readFileSync(f.envFile, "utf8").replace("CHAT_ID=42", "CHAT_ID=43"));
   await assert.rejects(connect(f.context), /身份|私聊/);
@@ -290,7 +299,7 @@ test("a changed bot or chat cannot reuse another identity's saved messages, and 
 test("oversized cards fail before sending and token loading stays local to the plugin", async (t) => {
   const before = process.env.TELEGRAM_BOT_TOKEN;
   const f = await fixture(t),
-    c = await connect(f.context);
+    c = await f.connect();
   t.after(() => c.close());
   await assert.rejects(c.send({ ...card, text: "x".repeat(4096) }), /4096/);
   assert.equal(
