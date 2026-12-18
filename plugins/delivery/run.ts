@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { itemSubject } from "../../worker/contract.ts";
 import { createIO, gh, isGitHubHiccup, type DeliveryOptions } from "./github.ts";
 import {
   ChecksStillRunning,
@@ -17,8 +18,8 @@ import {
 import { deliveryReceipt, question, receiptBlock, subjectNumber } from "./input.ts";
 import {
   hasLabel,
+  resumeHandoff,
   retryHandoff,
-  retryState,
   runHook,
   tellQuestion,
   tellReturn,
@@ -29,10 +30,17 @@ import {
 const STILL_RUNNING = "完整检查还在跑，一分钟后接着等";
 
 type Options = DeliveryOptions & { progressCommand?: string; notifyCommand?: string; direct?: boolean };
-type Context = Parameters<typeof subjectNumber>[1] & {
+type Context = { events: { subject: string; type?: string; receivedAt?: string }[] } & {
   answers?: unknown[];
   timers?: Parameters<typeof retryHandoff>[0];
 };
+/** When the newest of the round's events reached the hub: a round the hub retries after a refusal still began then. */
+function askedAt(context: Context) {
+  const fresh = context.events.filter((event) => event.type && event.type !== "timer.due");
+  const source = fresh.length ? fresh : context.timers?.length ? [] : context.events;
+  const times = source.map((event) => Date.parse(event.receivedAt ?? "")).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : undefined;
+}
 type HandoffResult = { text: string; exit?: 1 | 2; retry?: NonNullable<ReturnType<typeof retryHandoff>> };
 
 async function handoff(
@@ -44,9 +52,7 @@ async function handoff(
   testLocalHealth: boolean,
 ): Promise<HandoffResult> {
   const timers = context.timers ?? [];
-  const previous = retryState(timers);
-  let head = previous?.head ?? "";
-  if (previous?.checkAfter !== undefined) io.checkRecovery = { head, after: previous.checkAfter };
+  let head = resumeHandoff(timers, io);
   let pr: any;
   const notify = options.notifyCommand;
   const sendBack = async (reason: string, detail: string): Promise<HandoffResult> => {
@@ -55,9 +61,10 @@ async function handoff(
     if (!hasLabel(current, "deliver")) return { text: "没事可做：交付标记已撤掉", exit: 2 };
     head = current.head.sha;
     if (current.auto_merge) await disableAuto(number, io);
-    if (!hasLabel(current, "deliver-attended") && notify) tellReturn(notify, repo, number, head, reason);
     await status(io, head, "delivery", "failure", reason);
-    gh(["pr", "edit", String(number), "--repo", repo, "--remove-label", "deliver,deliver-review"]);
+    // The owner hears only if no agent takes the return up within the half hour: the mark lets the hub's look find it then.
+    const awaited = notify && !hasLabel(current, "deliver-attended") ? ["--add-label", "deliver-attended"] : [];
+    gh(["pr", "edit", String(number), "--repo", repo, ...awaited, "--remove-label", "deliver,deliver-review"]);
     await io.report?.("returned", head, { detail });
     return { text: `交付退回：${reason}`, exit: 1 };
   };
@@ -73,12 +80,15 @@ async function handoff(
     pr = await io.api(`pulls/${number}`);
     head = pr.head.sha;
     if (io.checkRecovery?.head !== head) io.checkRecovery = undefined;
+    if (io.checkRerun?.head !== head) io.checkRerun = undefined;
     if (!hasLabel(pr, "deliver")) {
       if (notify && hasLabel(pr, "deliver-attended")) {
         const { statuses } = await io.api(`commits/${head}/status?per_page=100`);
         const latest = statuses.find((item: any) => item.context === "delivery");
-        if (unattendedFailure(pr.labels, latest)) {
-          tellReturn(notify, repo, number, head, latest.description);
+        // A closed, unmerged change needs nobody; a merged one whose release failed still does.
+        const dropped = pr.state === "closed" && !pr.merged_at;
+        if (!dropped && unattendedFailure(pr.labels, latest)) {
+          tellReturn(notify, repo, pr, head, latest.description, latest.id ?? latest.created_at);
           gh(["pr", "edit", String(number), "--repo", repo, "--remove-label", "deliver-attended"]);
           return { text: "已转告无人领取的交付结果" };
         }
@@ -86,6 +96,7 @@ async function handoff(
       return { text: "没事可做：没有待交付的标记", exit: 2 };
     }
     if (pr.state === "closed" && !pr.merged_at) {
+      io.cleanupReview?.(number);
       await status(io, head, "delivery", "failure", "合并请求已关闭，未合并或发布");
       gh(["pr", "edit", String(number), "--repo", repo, "--remove-label", "deliver,deliver-review,deliver-attended"]);
       await io.report?.("returned", head, { detail: "closed" });
@@ -101,7 +112,7 @@ async function handoff(
     if (error instanceof DeliverySuperseded) return { text: error.message, exit: 2 };
     if (error instanceof ChecksStillRunning) {
       await io.report?.("retrying", error.head, { detail: "checks" });
-      return { text: STILL_RUNNING, retry: waitHandoff(timers, error.head, Date.now(), io.checkRecovery) };
+      return { text: STILL_RUNNING, retry: waitHandoff(timers, error.head, Date.now(), io) };
     }
     if (error instanceof DeliveryRefusal) {
       head = error.head ?? head;
@@ -111,7 +122,7 @@ async function handoff(
         error = writeError;
       }
     }
-    head = io.checkRecovery?.head ?? head;
+    head = io.checkRerun?.head ?? io.checkRecovery?.head ?? head;
     const hiccup = isGitHubHiccup(error);
     // The round's own output keeps the whole message; the board and the commit get the first line of what failed said.
     const message = error instanceof Error ? error.message : String(error);
@@ -119,14 +130,7 @@ async function handoff(
     const said = String((error as { stderr?: unknown })?.stderr ?? "").trim() || message;
     const cause = [...(said.split("\n").find((line) => line.trim()) ?? "").trim()].slice(0, 60).join("");
     const canReturn = !!pr && hasLabel(pr, "deliver");
-    const retry = retryHandoff(
-      timers,
-      head,
-      hiccup,
-      Date.now(),
-      canReturn || options.direct === true,
-      io.checkRecovery,
-    );
+    const retry = retryHandoff(timers, head, hiccup, Date.now(), canReturn || options.direct === true, io);
     if (retry) {
       if (head) await io.report?.("retrying", head, { detail: hiccup ? "github" : "execution" });
       return {
@@ -142,7 +146,7 @@ async function handoff(
       );
     } catch {
       if (options.direct) return { text: "暂时写不回交付结果，请稍后重交", exit: 2 };
-      const retry = retryHandoff(timers, head, hiccup, Date.now(), false, io.checkRecovery)!;
+      const retry = retryHandoff(timers, head, hiccup, Date.now(), false, io)!;
       return { text: "暂时写不回交付结果，一分钟后接着查", retry };
     }
   }
@@ -162,7 +166,8 @@ export async function run(repo: string, context: Context, testLocalHealth = fals
         }
       }
     : options.report;
-  const makeIO = () => createIO(repo, folder, { ...options, report });
+  const makeIO = () =>
+    Object.assign(createIO(repo, folder, { mergeLock: true, ...options, report }), { askedAt: askedAt(context) });
   const io = makeIO();
   try {
     if (options.notifyCommand || options.direct) {
@@ -191,13 +196,15 @@ export async function run(repo: string, context: Context, testLocalHealth = fals
       }
       return `有一件事需要你处理\n${receiptBlock({ ask: [question(issue)] })}`;
     }
+    const timers = context.timers ?? [];
+    resumeHandoff(timers, io);
     try {
       const result = await deliver(repo, number, io, testLocalHealth);
       return deliveryReceipt(number, result, hasLabel(issue, "deliver-attended"));
     } catch (error) {
       if (error instanceof DeliverySuperseded) return error.message;
       if (error instanceof ChecksStillRunning)
-        return `${STILL_RUNNING}\n${receiptBlock({ later: [waitHandoff([], error.head)] })}`;
+        return `${STILL_RUNNING}\n${receiptBlock({ later: [waitHandoff(timers, error.head, Date.now(), io)] })}`;
       const pr = await io.api(`pulls/${number}`);
       if (pr.auto_merge) await disableAuto(number, io);
       await status(io, pr.head.sha, "delivery", "failure", (error as Error).message);
@@ -225,7 +232,7 @@ if (import.meta.main) {
   });
   const context =
     values.pr !== undefined
-      ? { events: [{ subject: `${repo}#${values.pr}` }] }
+      ? { events: [{ subject: itemSubject(repo, values.pr) }] }
       : JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT!, "utf8"));
   run(repo, context, values["test-local-health"], {
     autoMerge: values["auto-merge"],

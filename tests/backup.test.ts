@@ -1,10 +1,12 @@
 // Failure modes: a backup or its check fails on a real hub's database, whose indexes call functions only the hub has; a backup
-// taken while the hub runs misses what's in the WAL; a restore leaves the old WAL beside the new database, or drops what's only
-// in the WAL of the folder it reads; a broken master.key or database is restored; a failed restore loses what it replaced, its
+// is reported as complete without the master key needed to restore it; a backup taken while the hub runs misses what's in
+// the WAL; a restore leaves the old WAL beside the new database, or drops what's only in the WAL of the folder it reads;
+// a broken master.key or database is restored; a failed restore loses what it replaced, its
 // WAL included; a restore killed while copying leaves a home without its database, key or config; a database too broken to read
 // stops the restore that would replace it; an empty database is taken for a backup and put in place of a working home; a
 // restore runs while anything has the database open, a hub started some other way or between requests included; a restore runs
-// without being confirmed.
+// without being confirmed; a backup that fails halfway leaves its files behind, and a retry is refused as not empty; a home
+// nothing was installed in backs up an empty database and calls it a backup.
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import {
@@ -74,6 +76,18 @@ function withWal(into: string) {
   writeFileSync(join(into, "master.key"), `${key}\n`, { mode: 0o600 });
 }
 
+test("a backup refuses a database without its master key", async () => {
+  const partial = folder();
+  withWal(partial);
+  rmSync(join(partial, "master.key"));
+  writeFileSync(join(partial, "rules.json"), "{}");
+  const target = join(folder(), "snapshot");
+  await assert.rejects(backup(partial, target), /master\.key/);
+  assert.ok(!existsSync(target), "no partial backup is left behind");
+  assert.ok(!existsSync(join(partial, "master.key")), "no replacement key is made");
+  assert.equal(rows(join(partial, "hub.db")), 2);
+});
+
 test("a real hub's data, backed up while it runs, comes back whole under its own key", async () => {
   hub.ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
   const target = join(folder(), "snapshot");
@@ -114,6 +128,33 @@ test("a backup into an empty folder that's already there makes it private: it ho
   chmodSync(target, 0o755);
   await backup(home, target);
   privateMode(target, 0o700);
+});
+
+test("a backup that fails halfway removes what it wrote, so the same folder can be tried again", async () => {
+  // A home nothing was installed in yet: refused before anything is written. Copying from it instead would open the missing
+  // database as a new empty one and hand back a folder that only `restore` would later refuse.
+  const unset = folder();
+  const refused = join(folder(), "snapshot");
+  await assert.rejects(backup(unset, refused), /还没装好/);
+  assert.ok(!existsSync(refused), "no folder is made for a backup that was refused");
+
+  const broken = folder();
+  withWal(broken);
+  mkdirSync(join(broken, "config.json"));
+
+  const fresh = join(folder(), "snapshot");
+  await assert.rejects(backup(broken, fresh));
+  assert.ok(!existsSync(fresh), "a folder it made is gone");
+
+  const beforehand = folder();
+  await assert.rejects(backup(broken, beforehand));
+  assert.deepEqual(readdirSync(beforehand), [], "a folder that was there is left empty, as it was found");
+
+  rmSync(join(broken, "config.json"), { recursive: true });
+  for (const target of [fresh, beforehand]) {
+    const { files } = await backup(broken, target);
+    assert.ok(files.includes("hub.db") && files.includes("master.key"), files.join());
+  }
 });
 
 test("a restore keeps what it replaced, and the old WAL doesn't stay beside the new database", async () => {

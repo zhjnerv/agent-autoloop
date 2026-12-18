@@ -113,6 +113,11 @@ test("only main provides configuration, with exact path patterns and explicit lo
   assert.throws(() => settings({ ...config, health: { ...health, url: "http://localhost:1234" } }, true));
   assert.throws(() => settings({ ...config, health: { ...health, url: "http://192.168.1.2" } }, true));
   assert.throws(() => settings({ ...config, review: { ...config.review, command: "sh bad" } }));
+  // Each value is compared as it is: a nested one would never match the health response, and every delivery would release.
+  const https = { ...health, url: "https://example.invalid/health" };
+  assert.ok(settings({ ...config, health: { ...https, require: { ok: true, db: "ok", count: 1, note: null } } }));
+  for (const require of [{ db: { ok: true } }, { services: ["up"] }])
+    assert.throws(() => settings({ ...config, health: { ...https, require } }));
 });
 test("a path pattern ending in ** covers every level below it", () => {
   assert.ok(matches("docs/a/b.md", ["docs/**"]));

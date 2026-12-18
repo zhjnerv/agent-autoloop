@@ -3,7 +3,8 @@
 // couldn't work, or that there was nothing to do, is taken as work done; a heading or a receipt ends up in the summary; a
 // receipt that doesn't parse, has unknown fields or breaks the protocol's limits is applied rather than sent back to be
 // rewritten; the receipt isn't found when the message says something after it, or a code block of another kind is taken for
-// one; a code fence inside one of the receipt's strings cuts it short; a result longer than the hub takes is sent as it
+// one; a code fence inside one of the receipt's strings cuts it short; a receipt within every limit of its own but
+// bigger as a whole than the hub takes in one request is handed in, refused and lost instead of sent back to be rewritten; a result longer than the hub takes is sent as it
 // is, or is cut through the middle of a character so its last glyph reaches the hub as garbage; a browser/login block is
 // reported as retryable failure; a session carried on keeps to the copy of its skill it read
 // before, though the skill has changed since. A rule's session title isn't the first line, so every run of it looks the
@@ -13,6 +14,7 @@
 // tags sit in the context file without the prompt saying what they are, or the prompt of a rule without them changes.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MAX_BODY, parseResult } from "../protocol/validate.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
 
 const job = (over: object = {}) => ({
@@ -261,6 +263,29 @@ test("a result is put together and checked as the hub will check it", () => {
   const long = resultFrom({ outcome: "done", summary: "a" + "😀".repeat(600) }, {});
   assert.equal(long.result.summary!.length, 499, "not cut through a character, and only the half dropped");
   assert.ok(resultFrom({ outcome: "failed", error: "x".repeat(600) }, {}).result.error!.length <= 500);
+});
+
+test("a receipt bigger as a whole than the hub takes is sent back to be rewritten, though each part is within its limit", () => {
+  // 100 events, each detail within its 4000 characters, the whole result made up to the given size in bytes.
+  const sized = (bytes: number) => {
+    const events = Array.from({ length: 100 }, (_, i) => ({ id: `row-${i}`, type: "item", detail: "" }));
+    const whole = () => Buffer.byteLength(JSON.stringify(parseResult({ outcome: "done", summary: "完成", events })));
+    let left = bytes - whole();
+    for (const event of events) {
+      const wide = Math.min(3990, Math.floor(left / 3));
+      event.detail = "中".repeat(wide);
+      left -= 3 * wide;
+    }
+    events[0].detail += "x".repeat(left);
+    assert.equal(whole(), bytes);
+    return resultFrom({ outcome: "done", summary: "完成", receipt: { events } }, {});
+  };
+  const fits = sized(MAX_BODY);
+  assert.equal(fits.problem, undefined);
+  assert.equal(fits.result.events!.length, 100);
+  const over = sized(MAX_BODY + 1);
+  assert.match(over.problem!, /events/);
+  assert.deepEqual(over.result, { outcome: "done", summary: "完成" }, "what stands without the receipt");
 });
 
 test("asking for a rewrite says not to redo anything", () => {

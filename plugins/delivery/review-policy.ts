@@ -8,23 +8,32 @@ export type SharedPolicy = {
   trusted_submitters: number[];
   reviewers: Record<string, Required<Pick<Reviewer, "model" | "effort">>>;
   default: string[];
+  low_risk?: string[];
   agents: Record<string, string[]>;
 };
 
 const isObject = (value: any) => value && typeof value === "object" && !Array.isArray(value);
+const POLICY_KEYS = new Set(["trusted_submitters", "reviewers", "default", "low_risk", "agents"]);
 
 export function sharedPolicy(value: any): SharedPolicy {
   const bad = () => {
     throw new Error("共用审查策略不正确：请检查审查器、深度、可信账号和非空默认审查列表");
   };
-  if (!isObject(value) || Object.keys(value).sort().join() !== "agents,default,reviewers,trusted_submitters") bad();
-  const { trusted_submitters, reviewers, agents, default: fallback } = value;
+  if (!isObject(value)) bad();
+  const keys = Object.keys(value);
+  if (
+    keys.some((key) => !POLICY_KEYS.has(key)) ||
+    !["trusted_submitters", "reviewers", "default", "agents"].every((key) => Object.hasOwn(value, key))
+  )
+    bad();
+  const { trusted_submitters, reviewers, agents, default: fallback, low_risk } = value;
   if (!Array.isArray(trusted_submitters) || !trusted_submitters.every((id) => Number.isSafeInteger(id) && id > 0))
     bad();
   if (!isObject(reviewers) || !isObject(agents)) bad();
   const validPlan = (plan: any) =>
     Array.isArray(plan) && plan.every((name) => typeof name === "string" && Object.hasOwn(reviewers, name));
   if (!validPlan(fallback) || !fallback.length) bad();
+  if (low_risk !== undefined && !validPlan(low_risk)) bad();
   for (const [agent, plan] of Object.entries(agents)) if (!AGENT.test(agent) || !validPlan(plan)) bad();
   const normalized = Object.fromEntries(
     Object.entries(reviewers).map(([name, raw]) => {
@@ -41,7 +50,13 @@ export function sharedPolicy(value: any): SharedPolicy {
       return [name, reviewer];
     }),
   );
-  return { trusted_submitters, reviewers: normalized, agents, default: fallback };
+  return {
+    trusted_submitters,
+    reviewers: normalized,
+    agents,
+    default: fallback,
+    ...(low_risk !== undefined && { low_risk }),
+  };
 }
 
 export async function readSharedPolicy(spec: string, apiFor: (repo: string) => (path: string) => Promise<any>) {
@@ -64,8 +79,15 @@ export function selectReview(
   policy?: SharedPolicy,
 ): NamedReviewer[] {
   if (policy) {
-    const selected = agent && Object.hasOwn(policy.agents, agent) ? policy.agents[agent] : policy.default;
-    return (required && !selected.length ? policy.default : selected).map((name) => ({
+    const listed = agent && Object.hasOwn(policy.agents, agent) ? policy.agents[agent] : undefined;
+    const plan = required
+      ? listed && listed.length
+        ? listed
+        : policy.default
+      : listed !== undefined
+        ? listed
+        : (policy.low_risk ?? policy.default);
+    return plan.map((name) => ({
       name,
       ...policy.reviewers[name],
     }));

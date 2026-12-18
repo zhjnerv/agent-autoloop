@@ -46,7 +46,7 @@ test("install paths and command arguments stay literal through the worker wrappe
       started: async () => ({}),
       result: async (_run: number, _token: string, body: unknown) => {
         results.push(body);
-        return {};
+        return { rejected: [] };
       },
     } as any,
   });

@@ -41,7 +41,8 @@ export function explainRules(text: string, now = Date.now(), zone = localZone())
     `Agent：${Object.entries(rules.agents)
       .map(([id, agent]) => {
         const limit = agent.maxActive ? `，最多同时 ${agent.maxActive} 轮` : "";
-        return `${id}（${agent.name}，${agent.worker}，权限 ${agent.access}${limit}）`;
+        const fallback = agent.fallback ? `，用量到上限时交给 ${agent.fallback}` : "";
+        return `${id}（${agent.name}，${agent.worker}，权限 ${agent.access}${limit}${fallback}）`;
       })
       .join("、")}`,
   ];

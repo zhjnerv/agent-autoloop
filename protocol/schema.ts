@@ -39,6 +39,9 @@ function visit(schema: any, item: any, path: string): string[] {
   if (item === null || typeof item !== "object") return [];
   const required: string[] = schema.required ?? [];
   const errors = required.filter((key) => !Object.hasOwn(item, key)).map((key) => `${path}.${key}`);
+  for (const [key, dependency] of Object.entries(schema.dependentSchemas ?? {})) {
+    if (Object.hasOwn(item, key)) errors.push(...visit(dependency, item, path));
+  }
   for (const [key, child] of Object.entries(item)) {
     const known = Object.hasOwn(schema.properties ?? {}, key) ? schema.properties[key] : undefined;
     const childPath = `${path}.${key}`;

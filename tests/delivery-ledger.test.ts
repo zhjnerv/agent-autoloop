@@ -1,22 +1,31 @@
-// Failure modes: a shared plan drops a repeated reviewer, a policy change reuses the old review, a retry rereviews the
-// same commit or ignores a finding, a new commit is reviewed with the whole branch, a forged description grants a review,
-// an expanded deep-review path reuses an ordinary review, a suggestion holds the change back or needs a 处理 line, a
-// clean sync lets an unfixed blocking finding through, the round after a blocking one looks for new edge cases instead
-// of checking that finding, a third round runs after two blocking ones, the commit the second round's findings were on
-// goes through, a newer commit waits on someone instead of going on once its findings are answered, a whole-branch review forgets the last round's findings, and a reviewer renamed by the policy (an agent's deep reviewer, or the default raised to the
-// same depth) reviews the whole branch again; a reviewer that names no model runs one model and has its round recorded
-// under another, so the next round credits a review that never ran. A final heading without a newline swallows the
-// first review round.
+// Failure modes: a shared plan drops a repeated reviewer, a policy change reuses the old review, a retry rereviews an
+// unanswered commit, a forged description grants a review, an expanded high-risk path reuses a low-risk review, a
+// low-risk finding holds the change back or needs a 处理 line, a non-veto 不改 decision on the same commit is forced
+// into a dummy commit or second round, an ordinary path triggers an unneeded second review, a high-risk fix recheck
+// starts a cold session instead of resuming the first round's session or leaks low-risk noise, a clean rebase onto
+// newer main triggers a third round while a genuine rewind escapes re-review, a reviewer renamed by policy reviews the
+// whole branch again, a final heading without a newline swallows the first review round, or a pushed fix that only
+// takes text out of an internal document is refused as never pushed when the finding was on that document, or lets a
+// finding on code through as fixed, or rejects a prose finding whose internal-document path contains spaces, or
+// reads the prose after a document's name as part of its path, or takes 处理 that opens with 接受 but says it was fixed
+// (接受建议，已修复) for a decision to keep the code, so the change goes through without the fix pushed.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { settings } from "../plugins/delivery/project.ts";
-import { readSharedPolicy, reviewDelivery, selectReview, codexCommand } from "../plugins/delivery/review.ts";
+import {
+  findingPath,
+  readSharedPolicy,
+  reviewDelivery,
+  selectReview,
+  codexCommand,
+} from "../plugins/delivery/review.ts";
 import { reviewCovers, reviewSignature } from "../plugins/delivery/review-policy.ts";
 import { ledger, renderRound } from "../plugins/delivery/review-ledger.ts";
+import { cleanupReviewSession, readReviewSession } from "../plugins/delivery/review-sessions.ts";
 
 test("a shared policy is read from main and can ask the same reviewer twice", async () => {
   const policy = await readSharedPolicy("example/config:policy.json", (repo) => async (path) => {
@@ -43,7 +52,64 @@ test("a shared policy is read from main and can ask the same reviewer twice", as
   );
 });
 
-test("the description holds the review across retries; only blocking findings return the change, and after two rounds a newer answered commit goes on unreviewed", async () => {
+test("a shared policy with low_risk uses fast review on ordinary paths and full default review on high-risk paths", async () => {
+  const policy = await readSharedPolicy("example/config:policy.json", () => async () => ({
+    content: Buffer.from(
+      JSON.stringify({
+        trusted_submitters: [1],
+        reviewers: {
+          codex: { model: "gpt-6.2-sol", effort: "high" },
+          "codex-fast": { model: "gpt-6.2-sol", effort: "low" },
+        },
+        default: ["codex"],
+        low_risk: ["codex-fast"],
+        agents: { codex: [] },
+      }),
+    ).toString("base64"),
+  }));
+  const config = settings({ repo: "example/app", internal: [], review: { points: "AGENTS.md" } });
+  assert.deepEqual(selectReview(config, "codex", false, policy), []);
+  assert.deepEqual(
+    selectReview(config, "codex", true, policy).map((r) => `${r.name}@${r.effort}`),
+    ["codex@high"],
+  );
+  assert.deepEqual(
+    selectReview(config, "claude", false, policy).map((r) => `${r.name}@${r.effort}`),
+    ["codex-fast@low"],
+  );
+  assert.deepEqual(
+    selectReview(config, "claude", true, policy).map((r) => `${r.name}@${r.effort}`),
+    ["codex@high"],
+  );
+  assert.deepEqual(
+    selectReview(config, null, false, policy).map((r) => `${r.name}@${r.effort}`),
+    ["codex-fast@low"],
+  );
+});
+
+test("multi-line 处理 replies and whitespace tweaks keep the review proof valid, while editing a finding invalidates it", () => {
+  const base = ledger("## 说明\n原文");
+  const rendered = renderRound(base, "codex/gpt-6.2-sol", ["high"], "0123456789ab", [
+    { level: "high", title: "app.ts:1 越权", how: "直接访问即可", text: "绕过鉴权" },
+    { level: "medium", title: "app.ts:9 漏入口", how: "移动端打开", text: "状态未同步" },
+    { level: "low", title: "小优化", how: "偶尔发生", text: "可改可不改" },
+  ]);
+  const original = base.append(rendered);
+  const originalDigest = ledger(original).rounds[0].digest;
+  const multilineReply = original
+    .replace("## Codex 审查", "## Codex 审查   ")
+    .replace("   处理：", "  处理：已修复鉴权检查。\n    - 检查：新增 guard-auth 测试\n    - 核实：本地通过")
+    .replace(/   处理：$/m, "   处理：不改，已确认移动端无该入口");
+  const parsed = ledger(multilineReply);
+  assert.equal(parsed.rounds.length, 1);
+  assert.equal(parsed.rounds[0].actionable, 2);
+  assert.equal(parsed.rounds[0].digest, originalDigest);
+  assert.deepEqual(parsed.unhandled, []);
+  const tampered = multilineReply.replace("绕过鉴权", "无关紧要");
+  assert.notEqual(ledger(tampered).rounds[0].digest, originalDigest);
+});
+
+test("ordinary paths finish in one round once the lead answers high/medium items, with or without a new commit", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-autoloop-ledger-"));
   try {
     const repo = join(root, "repo");
@@ -70,8 +136,9 @@ let prompt='';for await(const b of process.stdin)prompt+=b;
 const diff=fs.readFileSync(process.argv[2],'utf8');
 fs.appendFileSync(process.argv[3],JSON.stringify({diff,prompt})+'\\n');
 const findings=[];
-if(/^\\+.*bad change/m.test(diff))findings.push({level:'挡上线',title:'有问题',how:'每次保存都会碰到',text:'数据会丢'});
-if(/^\\+.*meh/m.test(diff))findings.push({level:'建议',title:'可以更好',how:'两个人同一秒改同一行时',text:'后写的盖掉先写的'});
+if(/^\\+.*bad change/m.test(diff))findings.push({level:'高',title:'有问题',how:'每次保存都会碰到',text:'数据会丢'});
+if(/^\\+.*mid issue/m.test(diff))findings.push({level:'中',title:'漏同步',how:'改完立刻刷新',text:'界面仍是旧值'});
+if(/^\\+.*meh/m.test(diff))findings.push({level:'低',title:'可以更好',how:'两个人同一秒改同一行时',text:'后写的盖掉先写的'});
 console.log(JSON.stringify({findings}));
 `,
     );
@@ -88,20 +155,18 @@ console.log(JSON.stringify({findings}));
     });
     const pr = {
       number: 7,
-      head: { sha: commit("feature.txt", "bad change\nmeh\n") },
+      head: { sha: commit("feature.txt", "bad change\nmid issue\nmeh\n") },
       labels: [],
       body: "## 作者写的说明\n原文",
     };
     const original = pr.body;
     const states = new Map<string, any[]>();
-    let tick = 0;
-    const at = () => new Date(Date.UTC(2026, 10, 19, 0, 0, tick++)).toISOString();
-    const run = (verifyOnly = false, settings = config) =>
-      reviewDelivery(repo, join(root, "snapshot"), main, pr, settings, {
+    const run = (verifyOnly = false, cfg = config) =>
+      reviewDelivery(repo, join(root, "snapshot"), main, pr, cfg, {
         api: async (path, body, method) => {
           if (path.startsWith("statuses/")) {
             const sha = path.slice("statuses/".length);
-            states.set(sha, [{ ...body, creator: { id: 1 }, created_at: at() }, ...(states.get(sha) ?? [])]);
+            states.set(sha, [{ ...body, creator: { id: 1 } }, ...(states.get(sha) ?? [])]);
             return {};
           }
           assert.equal(path, "pulls/7");
@@ -112,68 +177,291 @@ console.log(JSON.stringify({findings}));
         reviewerId: () => 1,
         verifyOnly,
       });
+
+    // Forged review section without a trusted proof is rejected.
     const builtin = { ...config, review: { ...config.review, command: undefined } };
     pr.body += `\n\n## Codex 审查\n\n第 1 轮（gpt-6.2-sol，high，审到 ${pr.head.sha.slice(0, 12)}）：没有发现问题。\n`;
     assert.match(((await run(true, builtin)) as { blocked: string }).blocked, /恢复.*审查记录/);
     pr.body = original;
 
-    // Round 1: the blocking finding returns the change; the suggestion is only recorded.
+    // Round 1: high + medium are listed with 处理：; low is bulleted for reference only.
     const first = (await run()) as { level: string }[];
     assert.deepEqual(
       first.map((finding) => finding.level),
-      ["block"],
+      ["high", "medium"],
     );
-    assert.match(pr.body, /第 1 轮[^\n]+挡上线 1 条，建议 1 条。/);
-    assert.match(pr.body, /1\. \*\*有问题\*\*\n\n   怎么发生：每次保存都会碰到\n   数据会丢\n\n   处理：/);
-    assert.match(pr.body, /建议（不挡上线）：\n\n- \*\*可以更好\*\*：两个人同一秒改同一行时。后写的盖掉先写的/);
-    assert.equal((pr.body.match(/处理：/g) ?? []).length, 1);
+    assert.match(pr.body, /第 1 轮[^\n]+高风险 1 条，中风险 1 条，低风险 1 条。/);
+    assert.match(pr.body, /1\. \*\*\[高\] 有问题\*\*\n\n   怎么发生：每次保存都会碰到\n   数据会丢\n\n   处理：/);
+    assert.match(pr.body, /2\. \*\*\[中\] 漏同步\*\*/);
+    assert.match(
+      pr.body,
+      /低风险（仅供参考，不强制处理）：\n\n- \*\*可以更好\*\*：两个人同一秒改同一行时。后写的盖掉先写的/,
+    );
+    assert.equal((pr.body.match(/处理：/g) ?? []).length, 2);
+
+    // Tampering with findings is caught; unanswered findings are blocked without re-running the reviewer.
     const reviewedBody = pr.body;
     for (const tampered of [original, reviewedBody.replace("有问题", "改掉了发现")]) {
       pr.body = tampered;
       assert.match(((await run(true)) as { blocked: string }).blocked, /恢复.*审查记录/);
     }
     pr.body = reviewedBody;
-    assert.match(((await run()) as { blocked: string }).blocked, /第 1 条/);
+    assert.match(((await run()) as { blocked: string }).blocked, /第 1、2 条还没有写处理决定/);
+    assert.equal(rounds().length, 1);
 
-    pr.body = pr.body.replace("处理：", "处理：不改");
-
-    // Round 2 only checks the blocking finding against the final change since round 1.
-    commit("feature.txt", "bad change\n");
-    pr.head.sha = commit("fix.txt", "still bad change\n");
-    assert.deepEqual(await run(true), { changed: true });
-    assert.equal(((await run()) as unknown[]).length, 1);
-    const second = rounds()[1];
-    assert.doesNotMatch(second.diff, /^\+bad change/m);
-    assert.match(second.diff, /still bad change/);
-    assert.match(second.prompt, /这一轮核对/);
-    assert.match(second.prompt, /有问题/);
-    assert.match(pr.body, /第 2 轮[^\n]+挡上线 1 条，建议 0 条。\n\n已经审了两轮[^\n]+不再审第三轮/);
-    assert.doesNotMatch(pr.body, /负责人|delivery-owner/);
-
-    // No third round and no one to ask: the commit the findings were on still never goes through.
-    pr.body = pr.body.replace(/处理：$/m, "处理：改了");
-    assert.match(((await run()) as { blocked: string }).blocked, /推新提交/);
-
-    // Going back to a commit from before the second round is no fix: it is reviewed again in full.
-    const secondHead = pr.head.sha;
-    pr.head.sha = execFileSync("git", ["rev-parse", `${secondHead}~2`], { cwd: repo, encoding: "utf8" }).trim();
-    assert.deepEqual(await run(true), { changed: true });
-    // Nor is going back to something that would otherwise need no review at all.
-    pr.head.sha = main;
-    assert.deepEqual(await run(true), { changed: true });
-    pr.head.sha = secondHead;
-
-    // A newer commit goes on once every finding is answered, without another review.
-    pr.head.sha = commit("later.txt", "another try\n");
-    pr.body = pr.body.replace(/处理：改了$/m, "处理：");
-    assert.match(((await run()) as { blocked: string }).blocked, /第 2 条还没有处理/);
-    pr.body = pr.body.replace(/处理：$/m, "处理：改了");
+    // Non-veto: answering both items with 不改 on the SAME commit lets delivery proceed directly without a dummy commit.
+    pr.body = pr.body.replace(/处理：$/m, "处理：不改，已核实为既定行为").replace(/处理：$/m, "处理：不改，已有刷新");
     assert.deepEqual(await run(true), []);
     assert.deepEqual(await run(), []);
-    assert.equal(rounds().length, 2);
+    assert.equal(rounds().length, 1);
+
+    // Ordinary path: pushing a fix commit after answering Round 1 also passes without triggering Round 2.
+    pr.head.sha = commit("feature.txt", "fixed\n");
+    assert.deepEqual(await run(true), []);
+    assert.deepEqual(await run(), []);
+    assert.equal(rounds().length, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("high-risk paths run one same-session lightweight recheck on code fixes, ignore 不改 without code changes, and survive a forward rebase onto main", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-autoloop-highrisk-"));
+  try {
+    const repo = join(root, "repo");
+    const sessions = join(root, "sessions");
+    mkdirSync(repo);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], {
+        cwd: repo,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    const commit = (path: string, text: string) => {
+      mkdirSync(join(repo, path, ".."), { recursive: true });
+      writeFileSync(join(repo, path), text);
+      git("add", path);
+      git("commit", "-qm", path);
+      return git("rev-parse", "HEAD");
+    };
+    git("init", "-q", "-b", "main");
+    commit("docs/notes.md", "kept\ntaken out by the fix\n");
+    const main1 = commit("AGENTS.md", "## 审查要点\n守住权限。\n");
+    git("switch", "-q", "-c", "feat");
+    const reviewer = join(root, "review.mjs");
+    const sid = "01a24bdf-b363-79b0-9632-3a7f4476a79e";
+    writeFileSync(
+      reviewer,
+      `import fs from 'node:fs';
+let prompt='';for await(const b of process.stdin)prompt+=b;
+const diff=fs.readFileSync(process.argv[2],'utf8');
+const resume=process.env.AGENT_REVIEW_RESUME||null;
+const dir=process.env.AGENT_REVIEW_DIR||process.cwd();
+fs.appendFileSync(process.argv[3],JSON.stringify({diff,prompt,resume,dir})+'\\n');
+if(!resume) console.error('session id: ${sid}');
+const findings=[];
+if(/^\\+.*bad auth/m.test(diff))findings.push({level:'高',title:'\`docs/notes.md\` 要求的校验在 \`auth/login.ts:1\` 缺失，越权',how:'直接访问接口',text:'绕过鉴权'});
+if(/^\\+.*still bad/m.test(diff)){
+  findings.push({level:'中',title:'原第 1 条未修全',how:'缺回退校验',text:'仍有缺口'});
+  findings.push({level:'低',title:'不应出现的低风险',how:'极少发生',text:'噪音'});
+}
+console.log(JSON.stringify({findings}));
+`,
+    );
+    const reviewed = join(root, "reviews.jsonl");
+    const rounds = () =>
+      readFileSync(reviewed, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    const config = settings({
+      repo: "example/app",
+      internal: ["docs/**"],
+      review: {
+        points: "AGENTS.md",
+        xhigh: ["auth/*"],
+        command: [process.execPath, reviewer, "{input}", reviewed],
+        trusted: [1],
+      },
+    });
+    const pr = { number: 9, head: { sha: commit("auth/login.ts", "bad auth\n") }, labels: [], body: "" };
+    const states = new Map<string, any[]>();
+    let currentMain = main1;
+    const run = (verifyOnly = false) =>
+      reviewDelivery(repo, join(root, "snapshot"), currentMain, pr, config, {
+        api: async (path, body, method) => {
+          if (path.startsWith("statuses/")) {
+            const sha = path.slice("statuses/".length);
+            states.set(sha, [{ ...body, creator: { id: 1 } }, ...(states.get(sha) ?? [])]);
+            return {};
+          }
+          if (method === "PATCH") pr.body = body.body;
+          return structuredClone(pr);
+        },
+        statuses: (sha) => states.get(sha) ?? [],
+        reviewerId: () => 1,
+        verifyOnly,
+        repo: "example/app",
+        sessionDir: sessions,
+      });
+
+    // Round 1 on high-risk path persists session id and stable snapshot dir.
+    assert.equal(((await run()) as unknown[]).length, 1);
+    const saved = readReviewSession("example/app", 9, "1", sessions);
+    assert.equal(saved?.sessionId, sid);
+    assert.equal(rounds()[0].resume, null);
+
+    // Claiming a code fix without pushing a new code commit is blocked (prevents forgotten git push).
+    const afterRound1 = pr.body;
+    pr.body = afterRound1.replace(/处理：$/m, "处理：已修复越权校验");
+    const unpushed = await run();
+    assert.ok(!Array.isArray(unpushed) && "blocked" in unpushed);
+    assert.match(unpushed.blocked, /第 1 条.*还没有新的代码提交/);
+    assert.ok(!Array.isArray(await run(true)) && "blocked" in ((await run(true)) as object));
+    assert.equal(rounds().length, 1);
+
+    // A push that only takes text out of an internal document does not answer a finding on code, even when its
+    // title names that document before the code it is about.
+    const beforeDocsPush = pr.head.sha;
+    pr.head.sha = commit("docs/notes.md", "kept\n");
+    const docsOnly = await run();
+    assert.ok(!Array.isArray(docsOnly) && "blocked" in docsOnly);
+    assert.match(docsOnly.blocked, /第 1 条.*还没有新的代码提交/);
+    assert.equal(rounds().length, 1);
+    git("reset", "-q", "--hard", beforeDocsPush);
+    pr.head.sha = beforeDocsPush;
+
+    // Answering 不改 with no new code commit passes immediately (no veto, no Round 2).
+    pr.body = afterRound1.replace(/处理：$/m, "处理：不改，已确认内部接口");
+    assert.deepEqual(await run(true), []);
+    assert.deepEqual(await run(), []);
+    assert.equal(rounds().length, 1);
+
+    // Pushing a code fix triggers ONE same-session lightweight recheck (medium effort, low findings filtered out).
+    pr.head.sha = commit("auth/login.ts", "still bad\n");
+    assert.deepEqual(await run(true), { changed: true });
+    const recheckFindings = (await run()) as { level: string }[];
+    assert.deepEqual(
+      recheckFindings.map((f) => f.level),
+      ["medium"],
+    );
+    assert.equal(rounds().length, 2);
+    assert.equal(rounds()[1].resume, sid, "Round 2 resumes the Round 1 session");
+    assert.equal(rounds()[1].dir, rounds()[0].dir, "Round 2 reuses the same snapshot directory");
+    assert.match(rounds()[1].prompt, /没有通过或拒绝的权限/);
+    assert.match(pr.body, /第 2 轮复核（[^）]+，medium，审到 /);
+    assert.doesNotMatch(pr.body, /不应出现的低风险/, "recheck drops leaked low-risk items");
+    assert.match(pr.body, /复核清单已出，不再进行下一轮审查/);
+
+    // Genuine rewind to an earlier commit before Round 2 still forces a full re-review.
+    const secondHead = pr.head.sha;
+    pr.body = pr.body.replace(/处理：$/m, "处理：已修");
+    pr.head.sha = execFileSync("git", ["rev-parse", `${secondHead}~1`], { cwd: repo, encoding: "utf8" }).trim();
+    assert.deepEqual(await run(true), { changed: true });
+    pr.head.sha = currentMain;
+    assert.deepEqual(await run(true), { changed: true });
+    pr.head.sha = secondHead;
+
+    // A branch moved onto a newer main that rewrites/drops reviewed content is treated as rewound, not a clean rebase.
+    git("switch", "-q", "main");
+    currentMain = commit("other.txt", "main moved forward\n");
+    git("switch", "-q", "-c", "rewritten", "main");
+    pr.head.sha = commit("auth/login.ts", "rewritten from scratch\n");
+    assert.deepEqual(await run(true), { changed: true });
+
+    // A clean forward rebase onto a newer main does NOT reset the completed recheck into a 3rd round.
+    git("switch", "-q", "feat");
+    git("rebase", "-q", "main");
+    pr.head.sha = commit("auth/login.ts", "clean final fix\n");
+    assert.deepEqual(await run(true), []);
+    assert.deepEqual(await run(), []);
+    assert.equal(rounds().length, 2);
+
+    // Cleanup removes the persisted PR session directory.
+    cleanupReviewSession("example/app", 9, sessions);
+    assert.equal(readReviewSession("example/app", 9, "1", sessions), null);
+    assert.ok(!existsSync(saved!.snapshotDir));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a finding on an internal document with spaces is answered by a push that only takes the text out", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-autoloop-prose-"));
+  try {
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], {
+        cwd: repo,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    const commit = (path: string, text: string) => {
+      mkdirSync(join(repo, path, ".."), { recursive: true });
+      writeFileSync(join(repo, path), text);
+      git("add", path);
+      git("commit", "-qm", path);
+      return git("rev-parse", "HEAD");
+    };
+    git("init", "-q", "-b", "main");
+    const main = commit("AGENTS.md", "## 审查要点\n守住权限。\n");
+    git("switch", "-q", "-c", "feat");
+    const reviewer = join(root, "review.mjs");
+    writeFileSync(
+      reviewer,
+      `import fs from 'node:fs';const diff=fs.readFileSync(process.argv[2],'utf8');
+console.log(JSON.stringify({findings:/^\\+.*how the change went/m.test(diff)?[{level:'中',title:'\`docs/review notes.md:2\` 记了改动经过',how:'只改内部文档',text:'合并请求说明里已有'}]:[]}));`,
+    );
+    const config = settings({
+      repo: "example/app",
+      internal: ["docs/*.md"],
+      review: { points: "AGENTS.md", command: [process.execPath, reviewer, "{input}"], trusted: [1] },
+    });
+    const pr = {
+      number: 9,
+      head: { sha: commit("docs/review notes.md", "kept\nhow the change went\n") },
+      labels: [],
+      body: "",
+    };
+    const states = new Map<string, any[]>();
+    const run = () =>
+      reviewDelivery(repo, join(root, "snapshot"), main, pr, config, {
+        api: async (path, body, method) => {
+          if (path.startsWith("statuses/")) {
+            const sha = path.slice("statuses/".length);
+            states.set(sha, [{ ...body, creator: { id: 1 } }, ...(states.get(sha) ?? [])]);
+            return {};
+          }
+          if (method === "PATCH") pr.body = body.body;
+          return structuredClone(pr);
+        },
+        statuses: (sha) => states.get(sha) ?? [],
+        reviewerId: () => 1,
+      });
+    assert.equal(((await run()) as unknown[]).length, 1);
+    pr.body = pr.body.replace(/处理：$/m, "处理：已删掉这段");
+    const unpushed = await run();
+    assert.ok(!Array.isArray(unpushed) && "blocked" in unpushed);
+    assert.match(unpushed.blocked, /第 1 条.*还没有新的提交/);
+    pr.head.sha = commit("docs/review notes.md", "kept\n");
+    assert.deepEqual(await run(), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("a finding's path is the one its title opens with: quoted paths may hold spaces, unquoted ones end at a space", () => {
+  const cases: [string, string | undefined][] = [
+    ["**[中] `docs/review notes.md:2` 记了改动经过", "docs/review notes.md"],
+    ["**[中] 「docs/review notes.md：2」 记了改动经过", "docs/review notes.md"],
+    ["**[中] docs/notes.md:3–5 和合并请求说明重复", "docs/notes.md"],
+    ["**[高] engine/plugins/delivery/review.ts:635、646 仅删文档也能跳过复核", "engine/plugins/delivery/review.ts"],
+    // The document is named first but the line is in code: no path is read, so the finding counts as one on code.
+    ["**[高] `docs/notes.md` 要求的校验在 `auth/login.ts:1` 缺失", undefined],
+    ["**[高] docs/notes.md 要求的校验在 auth/login.ts:1 缺失", undefined],
+    ["**[中] 记了改动经过", undefined],
+  ];
+  for (const [title, path] of cases) assert.equal(findingPath(title), path, title);
 });
 
 test("a round after a clean one reviews the new commits in full; a new reviewer reviews the whole branch, known findings included", async () => {
@@ -201,7 +489,7 @@ test("a round after a clean one reviews the new commits in full; a new reviewer 
       `import fs from 'node:fs';
 let prompt='';for await(const b of process.stdin)prompt+=b;
 fs.appendFileSync(process.argv[3],JSON.stringify({diff:fs.readFileSync(process.argv[2],'utf8'),prompt})+'\\n');
-const findings=/^\\+.*bad/m.test(fs.readFileSync(process.argv[2],'utf8'))?[{level:'挡上线',title:'登录没校验',how:'每次登录',text:'谁都能进'}]:[];
+const findings=/^\\+.*bad/m.test(fs.readFileSync(process.argv[2],'utf8'))?[{level:'高',title:'登录没校验',how:'每次登录',text:'谁都能进'}]:[];
 console.log(JSON.stringify({findings}));
 `,
     );
@@ -218,8 +506,8 @@ console.log(JSON.stringify({findings}));
     });
     const pr = { number: 7, head: { sha: commit("feature.txt", "first\n") }, labels: [], body: "" };
     const states = new Map<string, any[]>();
-    const run = (verifyOnly = false, settings = config) =>
-      reviewDelivery(repo, join(root, "snapshot"), main, pr, settings, {
+    const run = (verifyOnly = false, cfg = config) =>
+      reviewDelivery(repo, join(root, "snapshot"), main, pr, cfg, {
         api: async (path, body, method) => {
           if (path.startsWith("statuses/")) {
             const sha = path.slice("statuses/".length);
@@ -238,8 +526,8 @@ console.log(JSON.stringify({findings}));
     assert.equal(((await run()) as unknown[]).length, 1);
     assert.match(rounds()[1].diff, /second/);
     assert.doesNotMatch(rounds()[1].diff, /first/);
-    assert.doesNotMatch(rounds()[1].prompt, /这一轮核对/);
-    // A new reviewer reviews the whole branch afresh, and still with the finding the last round left.
+    assert.doesNotMatch(rounds()[1].prompt, /轻量复核/);
+    // A new reviewer reviews the whole branch afresh, and still includes the finding the last round left.
     pr.body = pr.body.replace("处理：", "处理：改了");
     pr.head.sha = commit("third.txt", "third\n");
     const another = { ...config, review: { ...config.review, command: [...config.review.command!, "another"] } };
@@ -248,7 +536,7 @@ console.log(JSON.stringify({findings}));
     assert.match(rounds()[2].diff, /first/);
     assert.match(rounds()[2].prompt, /登录没校验/);
     assert.match(pr.body, /第 3 轮（[^\n]+，审到 /);
-    // A path the project always reviews does not change the depth: nothing new to read, nothing new to run.
+    // A path the project always reviews does not change the depth when command/effort stays the same.
     const always = { ...another, review: { ...another.review, xhigh: ["feature.txt"] } };
     assert.notDeepEqual(await run(true, always), { changed: true });
   } finally {
@@ -267,7 +555,6 @@ test("a reviewer that names no model runs the one its round is credited with", (
 test("a round keeps its credit when the same model reviewed at the same depth, whatever the policy named it", () => {
   const deep = { name: "codex-deep", model: "gpt-6.2-sol", effort: "xhigh" };
   const plain = { name: "codex", model: "gpt-6.2-sol", effort: "high" };
-  // The same model at the same depth under another name.
   assert.ok(reviewCovers({ signature: "codex/gpt-6.2-sol@xhigh", effort: "xhigh" }, [deep], ["xhigh"]));
   assert.ok(reviewCovers({ signature: "codex/gpt-6.2-sol", effort: "xhigh" }, [deep], ["xhigh"]));
   assert.ok(!reviewCovers({ signature: "codex/gpt-6.2-sol", effort: "high" }, [plain], ["xhigh"]));
@@ -282,15 +569,41 @@ test("a round keeps its credit when the same model reviewed at the same depth, w
   assert.ok(!reviewCovers(recorded, [command], ["high"]));
 });
 
+test("处理 opening with 接受 keeps the code unless it says the code was fixed", () => {
+  const base = ledger("");
+  const body = base.append(
+    renderRound(base, "codex/m", ["high"], "a".repeat(40), [
+      { level: "medium", title: "cli/main.ts:1 提示", how: "查看状态", text: "显示不准确" },
+    ]),
+  );
+  const claimed = (reply: string) => ledger(body.replace(/处理：$/m, `处理：${reply}`)).rounds[0].claimedFixed;
+  for (const reply of ["已修复提示", "接受建议，已修复提示", "接受这个限制，已修复提示", "接受建议，已经改好了"])
+    assert.deepEqual(claimed(reply), [1], reply);
+  for (const reply of [
+    "不改，保留原文",
+    "接受风险，不改",
+    "接受当前风险，不改",
+    "接受风险",
+    "接受，保留现状",
+    "不改，上游已修复",
+    "误报，无需修复",
+    "无需修复，入口已下线",
+    "不改，已确认移动端无该入口",
+    "暂不处理，不用修复",
+    "已知限制，不改",
+  ])
+    assert.deepEqual(claimed(reply), [], reply);
+});
+
 test("a finding written over several lines stays one finding inside the review record", () => {
   const how = "1. 打开页面\n2. 连点两次\n## 结果";
   const text = "1. 发了两封\n## 后果";
   const round = renderRound(ledger(""), "codex/m", ["high"], "a".repeat(40), [
-    { level: "block", title: "重复发信", how, text },
+    { level: "high", title: "重复发信", how, text },
   ]);
   const record = ledger(ledger("").append(round));
   assert.equal(record.rounds.length, 1);
-  assert.equal(record.rounds[0].blocking, 1);
+  assert.equal(record.rounds[0].actionable, 1);
   assert.deepEqual(record.unhandled, [1]);
 });
 
@@ -301,11 +614,12 @@ test("the first review fills an empty heading at the end of the pull request des
   assert.equal(ledger(body).rounds[0]?.number, 1);
 });
 
-test("answering a blocking finding with 不改 and only a docs commit has the next round check it against the whole change", async () => {
-  const root = mkdtempSync(join(tmpdir(), "agent-autoloop-ledger-"));
+test("policy upgrade on a high-risk PR starts a fresh review session instead of resuming the prior policy session", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-autoloop-session-policy-"));
+  const sessions = join(root, "sessions");
   try {
     const repo = join(root, "repo");
-    mkdirSync(join(repo, "docs"), { recursive: true });
+    mkdirSync(repo);
     const git = (...args: string[]) =>
       execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], {
         cwd: repo,
@@ -313,34 +627,49 @@ test("answering a blocking finding with 不改 and only a docs commit has the ne
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     const commit = (path: string, text: string) => {
+      mkdirSync(join(repo, path, ".."), { recursive: true });
       writeFileSync(join(repo, path), text);
       git("add", path);
       git("commit", "-qm", path);
       return git("rev-parse", "HEAD");
     };
     git("init", "-q", "-b", "main");
-    const main = commit("AGENTS.md", "## 审查要点\n保住行为。\n");
+    const main = commit("AGENTS.md", "## 审查要点\n保住权限。\n");
+    git("switch", "-q", "-c", "feat");
     const reviewer = join(root, "review.mjs");
-    const reviewed = join(root, "reviews.jsonl");
+    const sid1 = "33333333-4444-5555-6666-777777777777";
+    const sid2 = "88888888-9999-aaaa-bbbb-cccccccccccc";
     writeFileSync(
       reviewer,
       `import fs from 'node:fs';
-let prompt='';for await(const b of process.stdin)prompt+=b;
-const diff=fs.readFileSync(process.argv[2],'utf8');
-fs.appendFileSync(process.argv[3],JSON.stringify({diff,prompt})+'\\n');
-const findings=/^\\+.*bad change/m.test(diff)?[{level:'挡上线',title:'有问题',how:'每次保存都会',text:'数据会丢'}]:[];
-console.log(JSON.stringify({findings}));
+const resume = process.env.AGENT_REVIEW_RESUME ?? null;
+const log = process.argv[3];
+const count = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').length : 0;
+fs.appendFileSync(log, JSON.stringify({ resume, tag: process.argv[4] ?? 'v1' }) + '\\n');
+if (!resume) console.error('session id: ' + (count === 0 ? '${sid1}' : '${sid2}'));
+console.log(JSON.stringify({ findings: [{ level: '高', title: '越权', how: '直接调用', text: '缺校验' }] }));
 `,
     );
-    const config = settings({
+    const reviewed = join(root, "reviews.jsonl");
+    const rounds = () =>
+      readFileSync(reviewed, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+    const baseCfg = settings({
       repo: "example/app",
-      internal: ["docs/*.md"],
-      review: { points: "AGENTS.md", command: [process.execPath, reviewer, "{input}", reviewed] },
+      internal: [],
+      review: {
+        points: "AGENTS.md",
+        xhigh: ["auth/*"],
+        command: [process.execPath, reviewer, "{input}", reviewed, "v1"],
+        trusted: [1],
+      },
     });
-    const pr = { number: 7, head: { sha: commit("feature.txt", "bad change\n") }, labels: [], body: "" };
+    const pr = { number: 12, head: { sha: commit("auth/a.ts", "v1\n") }, labels: [], body: "" };
     const states = new Map<string, any[]>();
-    const run = () =>
-      reviewDelivery(repo, join(root, "snapshot"), main, pr, config, {
+    const run = (cfg = baseCfg) =>
+      reviewDelivery(repo, join(root, "snapshot"), main, pr, cfg, {
         api: async (path, body, method) => {
           if (path.startsWith("statuses/")) {
             const sha = path.slice("statuses/".length);
@@ -352,17 +681,29 @@ console.log(JSON.stringify({findings}));
         },
         statuses: (sha) => states.get(sha) ?? [],
         reviewerId: () => 1,
+        repo: "example/app",
+        sessionDir: sessions,
       });
-    assert.equal(((await run()) as unknown[]).length, 1);
-    pr.body = pr.body.replace("处理：", "处理：不改，理由见文档");
-    pr.head.sha = commit("docs/why.md", "为什么不改\n");
-    assert.equal(((await run()) as unknown[]).length, 1);
-    const second = readFileSync(reviewed, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))[1];
-    assert.match(second.diff, /bad change/);
-    assert.match(second.prompt, /有问题/);
+
+    await run(baseCfg);
+    assert.equal(readReviewSession("example/app", 12, "1", sessions)?.sessionId, sid1);
+
+    // Upgrade reviewer policy/command: must NOT resume sid1 even though the PR and slot match.
+    const upgradedCfg = settings({
+      repo: "example/app",
+      internal: [],
+      review: {
+        points: "AGENTS.md",
+        xhigh: ["auth/*"],
+        command: [process.execPath, reviewer, "{input}", reviewed, "v2"],
+        trusted: [1],
+      },
+    });
+    pr.body = pr.body.replace(/处理：$/m, "处理：已修");
+    pr.head.sha = commit("auth/a.ts", "v2\n");
+    await run(upgradedCfg);
+    assert.equal(rounds()[1].resume, null);
+    assert.equal(readReviewSession("example/app", 12, "1", sessions)?.sessionId, sid2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,5 +1,6 @@
 // The clock's events. Failure cases: a schedule fires when it isn't due, twice for one moment, or on a schedule that has
-// just been changed, or by the old zone's clock once the timezone has changed; a hub asleep through several runs each of them (only the latest is owed) or none; a timer fires early,
+// just been changed, or by the old zone's clock once the timezone has changed, or for a moment that went by while it was
+// taken out or made to take events; a hub asleep through several runs each of them (only the latest is owed) or none; a timer fires early,
 // twice, or doesn't wake its own thread in its session; writing the same key makes a second timer; cancelling leaves it; a
 // fired timer stops a new one being set under its key; a fired check doesn't name the event the source posted, or stops
 // naming it once a check is set by a check round, or once that round asks a question and the answer wakes the next; a bad
@@ -82,6 +83,43 @@ test("a schedule that changes starts counting from the change", () => {
   changed.rules[4].when.cron = "*/5 * * * *";
   writeFileSync(rulesFile, JSON.stringify(changed));
   tick(at(121));
+});
+
+test("a schedule taken out, or made to take events, and put back starts counting from when it's back (#544)", () => {
+  const before = readFileSync(rulesFile, "utf8");
+  const without = (when?: object) => {
+    const changed = JSON.parse(before);
+    changed.rules = changed.rules
+      .map((rule: { name: string }) => (rule.name !== "巡检" ? rule : when && { ...rule, when }))
+      .filter(Boolean);
+    return JSON.stringify(changed);
+  };
+  try {
+    for (const away of [without(), without({ source: "ops", types: ["alert.raised"] })]) {
+      clean();
+      tick(at(0));
+      writeFileSync(rulesFile, away);
+      tick(at(1));
+      tick(at(7));
+      writeFileSync(rulesFile, before);
+      tick(at(8));
+      assert.deepEqual(ticks(), [], "the moment that went by while it was away isn't owed");
+      tick(at(10));
+      assert.deepEqual(ticks(), ["巡检@2026-10-18T02:10:00.000Z"]);
+    }
+    // Another rule's edit leaves it be: asleep through its moment, it still owes the latest.
+    clean();
+    tick(at(0));
+    const other = JSON.parse(before);
+    other.rules[0].prompt = "换个说法";
+    writeFileSync(rulesFile, JSON.stringify(other));
+    tick(at(1));
+    tick(at(7));
+    assert.deepEqual(ticks(), ["巡检@2026-10-18T02:05:00.000Z"]);
+  } finally {
+    writeFileSync(rulesFile, before);
+    reloadRules();
+  }
 });
 
 test("a timezone that changes moves a schedule to the new zone's clock from the change", () => {

@@ -8,6 +8,11 @@
 // the owner's key or ends the server instead of being refused. An answer carrying both a choice and a text of its own,
 // or neither of them, is passed on for the hub to make sense of. A typo in an answer field reaches the hub and the
 // client sees success even though its typed answer was lost.
+// Machine-readable hub results are missing from structuredContent or disagree with the JSON kept for text-only clients;
+// an array result is advertised as a 2025-11-25 structured object and strict clients reject it.
+// Cancelling a tool call leaves its HTTP request running or sends a late response; unknown, malformed or completed
+// cancellation notifications disturb other calls. Reusing an in-flight request id runs the same tool twice, sends two
+// answers, and leaves cancellation pointing at only the later call.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -71,6 +76,48 @@ async function connect(
   await answered(1);
   return { child, closed, send, answers, answered, close };
 }
+
+test("object tool results are structured without changing the text-only result", async () => {
+  const facts = [{ seq: 1, type: "finish" }];
+  const mcp = await connect((req, res) => {
+    if (req.url === "/v1/runs/1/why") res.end(JSON.stringify(facts));
+    else if (req.url === "/v1/runs/2/why") {
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: "没有这一轮" }));
+    } else res.end(req.url === "/v1/state?before=1" ? "[]" : "{}");
+  });
+  try {
+    mcp.send({ id: 2, method: "tools/list" });
+    const tools = (await mcp.answered(2)).result.tools as any[];
+    for (const tool of tools) {
+      if (tool.name === "why") assert.equal(tool.outputSchema, undefined);
+      else assert.deepEqual(tool.outputSchema, { type: "object" }, tool.name);
+    }
+
+    mcp.send({ id: 3, method: "tools/call", params: { name: "status", arguments: {} } });
+    const objectResult = (await mcp.answered(3)).result;
+    assert.deepEqual(objectResult.structuredContent, {});
+    assert.deepEqual(JSON.parse(objectResult.content[0].text), objectResult.structuredContent);
+
+    mcp.send({ id: 4, method: "tools/call", params: { name: "why", arguments: { run: 1 } } });
+    const arrayResult = (await mcp.answered(4)).result;
+    assert.equal(arrayResult.structuredContent, undefined);
+    assert.deepEqual(JSON.parse(arrayResult.content[0].text), facts);
+
+    mcp.send({ id: 5, method: "tools/call", params: { name: "why", arguments: { run: 2 } } });
+    const errorResult = (await mcp.answered(5)).result;
+    assert.equal(errorResult.isError, true);
+    assert.equal(errorResult.structuredContent, undefined);
+
+    mcp.send({ id: 6, method: "tools/call", params: { name: "status", arguments: { before: 1 } } });
+    const wrongShape = (await mcp.answered(6)).result;
+    assert.equal(wrongShape.isError, true);
+    assert.match(wrongShape.content[0].text, /不是 JSON 对象/);
+    assert.equal(wrongShape.structuredContent, undefined);
+  } finally {
+    await mcp.close();
+  }
+});
 
 test("a machine holding only the owner's key is offered no source tool, and asking for one is refused", async () => {
   const calls: string[] = [];
@@ -232,7 +279,7 @@ test("status goes back a page of runs when given before; runs lists finished run
     const paged = (await mcp.answered(4)).result;
     assert.equal(paged.isError, undefined);
     assert.deepEqual(JSON.parse(paged.content[0].text), { runs: [finished], before: null });
-    assert.deepEqual(urls, ["/v1/state?before=41", "/v1/runs?rule=%E5%B7%A1%E6%A3%80&before=41", "/v1/state"]);
+    assert.deepEqual(urls, ["/v1/state?before=41", "/v1/runs?rule=%E5%B7%A1%E6%A3%80&before=41", "/v1/runs"]);
   } finally {
     await mcp.close();
   }
@@ -276,6 +323,94 @@ test("a slow tool call holds up neither a ping nor another call, and is still an
     assert.equal(mcp.child.exitCode, 0);
   } finally {
     release();
+    await mcp.close();
+  }
+});
+
+test("a duplicate in-flight request id runs once, then can be reused after completion", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let calls = 0;
+  let started!: () => void;
+  const firstStarted = new Promise<void>((resolve) => (started = resolve));
+  const mcp = await connect(async (_req, res) => {
+    const call = ++calls;
+    if (call === 1) {
+      started();
+      await held;
+    }
+    res.end(JSON.stringify({ call }));
+  });
+  try {
+    const request = { id: 2, method: "tools/call", params: { name: "status", arguments: {} } };
+    mcp.send(request);
+    await firstStarted;
+    mcp.send(request);
+    mcp.send({ id: 3, method: "ping" });
+    assert.deepEqual((await mcp.answered(3)).result, {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls, 1, "the duplicate did not reach the hub");
+
+    release();
+    assert.equal((await mcp.answered(2)).result.structuredContent.call, 1);
+    assert.equal(mcp.answers().filter((answer) => answer.id === 2).length, 1, "the request has one answer");
+
+    mcp.send(request);
+    const end = Date.now() + 5_000;
+    while (mcp.answers().filter((answer) => answer.id === 2).length < 2) {
+      if (Date.now() > end) assert.fail("the completed request id could not be reused");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(calls, 2);
+    assert.equal(mcp.answers().filter((answer) => answer.id === 2)[1].result.structuredContent.call, 2);
+  } finally {
+    release();
+    await mcp.close();
+  }
+});
+
+test("cancelling a tool call closes its HTTP request and sends no late response", async () => {
+  let requestStarted!: () => void;
+  const started = new Promise<void>((resolve) => (requestStarted = resolve));
+  let requestClosed!: () => void;
+  const closed = new Promise<void>((resolve) => (requestClosed = resolve));
+  const mcp = await connect((req, res) => {
+    requestStarted();
+    res.on("close", requestClosed);
+  });
+  try {
+    mcp.send({ id: 2, method: "tools/call", params: { name: "status", arguments: {} } });
+    await started;
+    mcp.send({ method: "notifications/cancelled", params: { requestId: 2, reason: "no longer needed" } });
+    await Promise.race([
+      closed,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("cancelled hub request stayed open")), 1_000)),
+    ]);
+
+    mcp.send({ method: "notifications/cancelled", params: { requestId: 999 } });
+    mcp.send({ method: "notifications/cancelled", params: {} });
+    mcp.send({ id: 3, method: "ping" });
+    assert.deepEqual((await mcp.answered(3)).result, {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+      mcp.answers().some((answer) => answer.id === 2),
+      false,
+      "a cancelled request has no response",
+    );
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("cancelling an already completed tool call changes nothing", async () => {
+  const mcp = await connect((_req, res) => res.end("{}"));
+  try {
+    mcp.send({ id: 2, method: "tools/call", params: { name: "status", arguments: {} } });
+    assert.deepEqual((await mcp.answered(2)).result.structuredContent, {});
+    mcp.send({ method: "notifications/cancelled", params: { requestId: 2 } });
+    mcp.send({ id: 3, method: "ping" });
+    assert.deepEqual((await mcp.answered(3)).result, {});
+  } finally {
     await mcp.close();
   }
 });

@@ -40,6 +40,11 @@ export function findOnPath(name: string, extensions = [".exe", ".com", ".cmd", "
   return null;
 }
 
+/** Both init and the worker skip batch files when looking up a command. */
+export function findCommandOnPath(name: string) {
+  return /\.bat$/i.test(name) ? null : findOnPath(name, [".exe", ".com", ".cmd", ".ps1"]);
+}
+
 /**
  * The npm.cmd and npx.cmd of npm 10 and later name their script in a variable set from %~dp0, then run
  * `"%NODE_EXE%" "%NPM_CLI_JS%" %*`. The npm they ship with is the one run: their step that may pick a newer npm installed
@@ -54,7 +59,8 @@ function throughVariable(shim: string) {
 export function commandLine(argv: string[]): [string, string[]] {
   if (process.platform !== "win32") return [argv[0], argv.slice(1)];
   let program = argv[0];
-  if (!path.isAbsolute(program)) program = findOnPath(program) ?? program;
+  // If only a .bat exists, keep the explicit refusal below instead of passing a bare name to spawn.
+  if (!path.isAbsolute(program)) program = findCommandOnPath(program) ?? findOnPath(program, [".bat"]) ?? program;
   if (/\.cmd$/i.test(program)) {
     const shim = readFileSync(program, "utf8");
     const entry = /"%(?:dp0%|~dp0)\\?([^"\r\n]+\.(?:[cm]?js|exe))"\s+%\*/i.exec(shim) ?? throughVariable(shim);

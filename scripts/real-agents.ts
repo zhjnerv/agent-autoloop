@@ -100,7 +100,7 @@ try {
     ),
   );
 } finally {
-  for (const entry of worker.entries())
+  for (const entry of await worker.entries())
     if (entry.pid) {
       try {
         process.kill(process.platform === "win32" ? entry.pid : -entry.pid, "SIGKILL");

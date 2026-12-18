@@ -225,6 +225,35 @@ test("a mistake says which rule and what is wrong", () => {
   assert.throws(() => parseRules("{ not json"), /不是 JSON/);
 });
 
+test("a built-in object property is not an agent or source", () => {
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    problem(
+      (r) => {
+        r.rules[0].to = name;
+      },
+      new RegExp(`规则「意见」.*to.*不是已登记的 Agent：${name}`),
+    );
+    problem(
+      (r) => {
+        r.rules[0].when.source = name;
+      },
+      new RegExp(`规则「意见」.*来源.*${name}`),
+    );
+    problem(
+      (r) => {
+        r.rules[4].emits.source = name;
+      },
+      new RegExp(`规则「巡检」.*emits.*${name}`),
+    );
+    problem((r) => {
+      r.elsewhere[0].to = name;
+    }, /定时任务「每周清理」.*to.*不是已登记的 Agent/);
+    problem((r) => {
+      r.elsewhere[0].source = name;
+    }, /定时任务「每周清理」.*source.*不是已登记的来源/);
+  }
+});
+
 test("types match exactly, by prefix or all", () => {
   assert.ok(typeMatches(["feedback.*"], "feedback.new"));
   assert.ok(!typeMatches(["feedback.*"], "feedbackx.new"));

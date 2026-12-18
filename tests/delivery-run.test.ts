@@ -7,20 +7,26 @@
 // a restarted check that still has no jobs is counted as an execution error instead of returned with its cause and notice;
 // syncing main before a restart saves that restart under the old head, so the next round restarts the same check again;
 // answering a finding without a new commit lets the commit with findings through; a suggestion returns the change; a full check
-// that is still running when the round's half hour is up uses up one of the five tries, so a slow check is returned.
+// that is still running when the round's half hour is up uses up one of the five tries, so a slow check is returned;
+// the poll asks GitHub one question at a time, so a change handed over waits behind twenty seconds of questions; without a
+// notify command, a check that fails while the handoff waits, or before the hub retries a refused round, is taken for one that
+// failed before the delivery was asked for and run again, or so is one failing before a handoff GitHub turned away at first
+// comes back; a long repository name makes a polled event's type too long, and the whole receipt is turned away; waiters
+// that find a dead owner's merge lock at the same moment each remove the lock another has just taken, so two merge at once.
 // Nothing here reaches GitHub: `gh` is a stand-in first on PATH, and the Git remote is a local folder.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { waitLive } from "../plugins/delivery/delivery.ts";
-import { createIO, github, isGitHubHiccup, type DeliveryOptions } from "../plugins/delivery/github.ts";
+import { createIO, github, isGitHubHiccup, pages, type DeliveryOptions } from "../plugins/delivery/github.ts";
 import { poll } from "../plugins/delivery/poll.ts";
 import { settings } from "../plugins/delivery/project.ts";
 import { run } from "../plugins/delivery/run.ts";
-import { readMessage } from "../worker/contract.ts";
+import { readMessage, resultFrom } from "../worker/contract.ts";
 
 const root = mkdtempSync(join(tmpdir(), "agent-autoloop-delivery-run-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -37,12 +43,29 @@ const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
 const { FAKE_GH_CALLS, FAKE_GH_ROUTES, FAKE_GH_STATUSES, FAKE_GH_BODIES } = process.env;
 const args = process.argv.slice(2);
 appendFileSync(FAKE_GH_CALLS, args.join(" ") + "\\n");
+if (process.env.FAKE_GH_SPANS) {
+  const spans = process.env.FAKE_GH_SPANS;
+  appendFileSync(spans, "b");
+  process.on("exit", () => appendFileSync(spans, "e"));
+  // Hold each question until the rest of its batch has started (FAKE_GH_BATCHES: the running totals at which a batch
+  // is whole), giving up after a few seconds. A slow machine starting processes late then can't split a batch, and
+  // questions asked one at a time still never overlap.
+  const started = () => readFileSync(spans, "utf8").split("b").length - 1;
+  const batch = Number(process.env.FAKE_GH_BATCHES.split(",").find((total) => Number(total) >= started()));
+  const deadline = Date.now() + 3000;
+  while (started() < batch && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+}
 const answer = JSON.parse(readFileSync(FAKE_GH_ROUTES, "utf8"))[args[1]];
 const written = /\\/statuses\\/(\\w+)$/.exec(args[1]);
 const asked = /\\/commits\\/(\\w+)\\/status\\?/.exec(args[1]);
 const listing = /\\/commits\\/(\\w+)\\/statuses\\?/.exec(args[1]);
 const pr = /\\/pulls\\/\\d+$/.test(args[1]);
 if (args[1] === "user") { console.log("42"); process.exit(0); }
+if (answer?.raw !== undefined) {
+  process.stdout.write(answer.raw);
+  if (answer.stderr) console.error(answer.stderr);
+  process.exit(answer.exitCode ?? 0);
+}
 if (answer?.fail || (answer === undefined && !written && !asked && !listing)) {
   console.error(answer?.fail ?? "gh: Not Found (HTTP 404)");
   process.exit(1);
@@ -79,6 +102,7 @@ process.env.FAKE_GH_ROUTES = routes;
 process.env.FAKE_GH_CALLS = calls;
 process.env.FAKE_GH_STATUSES = statuses;
 process.env.FAKE_GH_BODIES = bodies;
+process.env.AGENT_AUTOLOOP_REVIEW_SESSIONS = join(root, "review-sessions");
 writeFileSync(statuses, "");
 writeFileSync(bodies, "{}");
 /** What the stand-in answers from here on, by the path after `gh api`, and a clean list of what it was asked. */
@@ -267,6 +291,92 @@ test("an item whose label record can't be read does not hold up the others", asy
     ["example/app#1:0:aaa", "example/app#2:9:bbb"],
   );
 });
+test("the poll asks its questions together, not one after another", async () => {
+  const spans = join(root, "spans.txt");
+  writeFileSync(spans, "");
+  answers({
+    "repos/example/app/issues?state=all&labels=deliver&per_page=100": [
+      { number: 1, pull_request: {} },
+      { number: 2, pull_request: {} },
+    ],
+    "repos/example/app/issues?state=all&labels=ask-owner&per_page=100": [],
+    "repos/example/app/issues/1/events?per_page=100": [{ event: "labeled", id: 8, label: { name: "deliver" } }],
+    "repos/example/app/issues/2/events?per_page=100": [{ event: "labeled", id: 9, label: { name: "deliver" } }],
+    "repos/example/app/pulls/1": { state: "open", head: { sha: "aaa" } },
+    "repos/example/app/pulls/2": { state: "open", head: { sha: "bbb" } },
+  });
+  process.env.FAKE_GH_SPANS = spans;
+  process.env.FAKE_GH_BATCHES = "2,6";
+  try {
+    const events = await poll("example/app");
+    assert.deepEqual(
+      events.map((event) => event.id),
+      ["example/app#1:8:aaa", "example/app#2:9:bbb"],
+    );
+  } finally {
+    delete process.env.FAKE_GH_SPANS;
+    delete process.env.FAKE_GH_BATCHES;
+  }
+  // Both label lists overlap, then both items' events and pull requests are in flight at once.
+  const trace = readFileSync(spans, "utf8");
+  assert.match(trace, /^bb/);
+  let open = 0;
+  let most = 0;
+  for (const mark of trace) most = Math.max(most, (open += mark === "b" ? 1 : -1));
+  assert.ok(most >= 4, trace);
+});
+
+test("a long repository name gives every polled event a type within the protocol, and one that fits keeps its own", async () => {
+  // GitHub allows a 39-character owner and a 100-character name; at 41 the type of an unattended return reached 65.
+  const repos = [
+    "org/" + "a".repeat(36),
+    "org/" + "a".repeat(37),
+    "org/" + "a".repeat(41),
+    "o".repeat(39) + "/" + "a".repeat(100),
+  ];
+  for (const repo of repos) {
+    const order = "&sort=created&direction=asc";
+    answers({
+      [`repos/${repo}/issues?state=all&labels=deliver&per_page=100${order}`]: [
+        { number: 1, pull_request: {} },
+        { number: 3, state: "open" },
+      ],
+      [`repos/${repo}/issues?state=all&labels=ask-owner&per_page=100${order}`]: [],
+      [`repos/${repo}/issues/1/events?per_page=100`]: [{ event: "labeled", id: 8, label: { name: "deliver" } }],
+      [`repos/${repo}/issues/3/events?per_page=100`]: [{ event: "labeled", id: 9, label: { name: "deliver" } }],
+      [`repos/${repo}/pulls/1`]: { state: "open", head: { sha: "aaa" } },
+      [`repos/${repo}/issues?state=all&labels=deliver-attended&per_page=100`]: [
+        { number: 2, pull_request: {}, labels: [{ name: "deliver-attended" }] },
+      ],
+      [`repos/${repo}/pulls/2`]: {
+        state: "open",
+        head: { sha: "bbb" },
+        labels: [{ name: "deliver-attended" }],
+        html_url: `https://github.com/${repo}/pull/2`,
+      },
+      [`repos/${repo}/commits/bbb/status?per_page=100`]: {
+        raw: JSON.stringify({
+          statuses: [{ id: 1, state: "failure", context: "delivery", created_at: "2020-01-01T00:00:00Z" }],
+        }),
+      },
+    });
+    const events = await poll(repo, true);
+    const { problem } = resultFrom({ outcome: "done", receipt: { events } }, {});
+    assert.equal(problem, undefined, repo);
+    const kinds = ["pr", "issue", "unacknowledged"];
+    assert.deepEqual(
+      events.map((event) => event.type.slice(event.type.lastIndexOf(".") + 1)),
+      kinds,
+    );
+    // Routing rules name each type that fits as they always have; only one that would pass 64 characters is cut, so at
+    // 45 characters the pull request's type stays whole while the unattended one is cut.
+    for (const [at, kind] of kinds.entries()) {
+      const whole = `delivery.${repo.replace("/", ".")}.${kind}`;
+      if (whole.length <= 64) assert.equal(events[at].type, whole);
+      else assert.equal(events[at].type.length, 64, events[at].type);
+    }
+  }
+});
 
 const reviewer = join(root, "reviewer.mjs");
 const plan = join(root, "plan.json");
@@ -347,7 +457,8 @@ test("a closed unmerged handoff records failure before clearing its queue labels
 test("a check restarted after syncing main is saved under the synchronized head when GitHub fails", async (t) => {
   startOver();
   reviewFinds([]);
-  t.mock.method(Date, "now", () => Date.parse("2026-11-12T00:00:00Z"));
+  const began = Date.parse("2026-11-12T00:00:00Z");
+  t.mock.method(Date, "now", () => began);
   const checks = `repos/example/app/actions/workflows/check.yml/runs?head_sha=${code}&event=pull_request&per_page=100`;
   const queued = { head_sha: code, event: "pull_request", status: "queued", created_at: "2026-11-11T00:00:00Z" };
   answers({
@@ -367,7 +478,13 @@ test("a check restarted after syncing main is saved under the synchronized head 
   );
   assert.equal(message.problem, undefined);
   const [retry] = (message.receipt as any).later;
-  assert.deepEqual(JSON.parse(retry.about), { head: code, github: 1, execution: 0, checkAfter: 10 });
+  assert.deepEqual(JSON.parse(retry.about), {
+    head: code,
+    github: 1,
+    execution: 0,
+    checkAfter: 10,
+    checkRerun: { head: code, began },
+  });
   assert.deepEqual(
     readFileSync(calls, "utf8")
       .split("\n")
@@ -397,7 +514,10 @@ test("an execution error says its cause in the round's result", async (t) => {
   );
   assert.match(String(message.summary), /交付步骤暂时出错（.*审查超过 30 分钟没有完成，已停止.*），一分钟后接着查/);
   const [retry] = (message.receipt as any).later;
-  assert.equal(JSON.parse(retry.about).execution, 1);
+  const saved = JSON.parse(retry.about);
+  assert.equal(saved.execution, 1);
+  assert.equal(saved.head, code);
+  assert.equal(saved.checkRerun.head, code);
 });
 
 test("a full check still running past the round's half hour comes back in a minute without using up a try", async (t) => {
@@ -434,14 +554,136 @@ test("a full check still running past the round's half hour comes back in a minu
     assert.equal(retry.at, new Date(started + 32 * 60_000).toISOString());
     // Handed off, the round carries the tries it had; under the hub's own retries it isn't a failed round at all.
     if (handedOff) {
-      assert.deepEqual(JSON.parse(retry.about), { head: code, github: 2, execution: 4 });
+      // ... and when this handoff began, so a check failing while it waits isn't taken for one that failed before it.
+      const { checkRerun, ...tries } = JSON.parse(retry.about);
+      assert.deepEqual(tries, { head: code, github: 2, execution: 4 });
+      assert.equal(checkRerun.head, code);
       assert.deepEqual(phases.at(-1), { phase: "retrying", detail: "checks" });
     }
     assert.notEqual(lastStatus("delivery")?.state, "failure");
   }
 });
 
-test("a check still stalled after a saved restart returns with its exact cause and notice, without an error retry", async (t) => {
+test("a check that fails while a handoff waits on it is the answer, not one to run again, on either entry", async (t) => {
+  const started = Date.parse("2026-11-12T12:00:00Z");
+  const checks = `repos/example/app/actions/workflows/check.yml/runs?head_sha=${code}&event=pull_request&per_page=100`;
+  const check = { id: 13, head_sha: code, event: "pull_request", created_at: "2026-11-12T12:00:00Z", run_attempt: 1 };
+  for (const handedOff of [false, true]) {
+    startOver();
+    reviewFinds([]);
+    answers({
+      ...delivering(openPr),
+      [checks]: { workflow_runs: [{ ...check, status: "in_progress", updated_at: "2026-11-12T12:00:00Z" }] },
+      "repos/example/app/actions/runs/13/jobs?filter=latest&per_page=100": {
+        jobs: [{ name: "check", status: "in_progress", conclusion: null }],
+      },
+      edit: {},
+    });
+    let clockReads = 0;
+    t.mock.method(Date, "now", () => started + (clockReads++ === 0 ? 0 : 31 * 60_000));
+    const notify = join(root, "notify-ignored.mjs");
+    writeFileSync(notify, `#!${process.execPath}\nfor await (const _ of process.stdin);\n`, { mode: 0o755 });
+    const options = handedOff ? { notifyCommand: notify } : {};
+    const first = readMessage(await run("example/app", about(8), true, options));
+    t.mock.restoreAll();
+    const [retry] = (first.receipt as any).later;
+    // The round's clock reads 12:31 from its second look on, so the handoff began at 12:31 at the latest.
+    assert.ok(JSON.parse(retry.about).checkRerun.began <= started + 31 * 60_000);
+
+    // The check fails half a minute after the first round gave up waiting: during this handoff, so it is the answer.
+    answers({
+      ...delivering(openPr),
+      [checks]: {
+        workflow_runs: [{ ...check, status: "completed", conclusion: "failure", updated_at: "2026-11-12T12:31:30Z" }],
+      },
+      "repos/example/app/actions/runs/13/jobs?filter=latest&per_page=100": {
+        jobs: [{ name: "check", status: "completed", conclusion: "failure" }],
+      },
+      edit: {},
+    });
+    t.mock.method(Date, "now", () => started + 32 * 60_000);
+    const second = run("example/app", { ...about(8), timers: [retry] }, true, options);
+    if (handedOff) assert.match(await second, /交付退回：完整检查没有通过/);
+    else await assert.rejects(second, /完整检查没有通过/);
+    t.mock.restoreAll();
+    assert.doesNotMatch(readFileSync(calls, "utf8"), /rerun-failed-jobs/, handedOff ? "handed off" : "plain");
+  }
+});
+
+test("a handoff that GitHub turned away at first still began when it was asked for", async (t) => {
+  startOver();
+  reviewFinds([]);
+  const checks = `repos/example/app/actions/workflows/check.yml/runs?head_sha=${code}&event=pull_request&per_page=100`;
+  const notify = join(root, "notify-ignored.mjs");
+  writeFileSync(notify, `#!${process.execPath}\nfor await (const _ of process.stdin);\n`, { mode: 0o755 });
+  // Asked at noon, and GitHub fails the very first look at the item, so the round comes back in a minute.
+  answers({ "repos/example/app/issues/8": { fail: "gh: HTTP 502" } });
+  t.mock.method(Date, "now", () => Date.parse("2026-11-12T12:00:00Z"));
+  const asked = { events: [{ subject: "example/app#8", receivedAt: "2026-11-12T12:00:00.000Z" }] };
+  const first = readMessage(await run("example/app", asked, true, { notifyCommand: notify }));
+  t.mock.restoreAll();
+  const [retry] = (first.receipt as any).later;
+
+  // The check fails half a minute after the ask; the round the timer wakes holds only the timer's own, later event.
+  answers({
+    ...delivering(openPr),
+    [checks]: {
+      workflow_runs: [
+        {
+          id: 13,
+          head_sha: code,
+          event: "pull_request",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 1,
+          created_at: "2026-11-12T11:50:00Z",
+          updated_at: "2026-11-12T12:00:30Z",
+        },
+      ],
+    },
+    "repos/example/app/actions/runs/13/jobs?filter=latest&per_page=100": {
+      jobs: [{ name: "check", status: "completed", conclusion: "failure" }],
+    },
+    edit: {},
+  });
+  t.mock.method(Date, "now", () => Date.parse("2026-11-12T12:01:00Z"));
+  const woken = { events: [{ subject: "example/app#8", receivedAt: "2026-11-12T12:01:00.000Z" }], timers: [retry] };
+  assert.match(await run("example/app", woken, true, { notifyCommand: notify }), /交付退回：完整检查没有通过/);
+  t.mock.restoreAll();
+  assert.doesNotMatch(readFileSync(calls, "utf8"), /rerun-failed-jobs/);
+});
+
+test("a round the hub retries after a refusal began when the delivery was asked for, so the same failure isn't run again", async (t) => {
+  startOver();
+  reviewFinds([]);
+  answers({
+    ...delivering(openPr),
+    [`repos/example/app/actions/workflows/check.yml/runs?head_sha=${code}&event=pull_request&per_page=100`]: {
+      workflow_runs: [
+        {
+          id: 13,
+          head_sha: code,
+          event: "pull_request",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 2,
+          created_at: "2026-11-12T12:00:00Z",
+          updated_at: "2026-11-12T12:10:00Z",
+        },
+      ],
+    },
+    "repos/example/app/actions/runs/13/jobs?filter=latest&per_page=100": {
+      jobs: [{ name: "check", status: "completed", conclusion: "failure" }],
+    },
+  });
+  // Asked at noon; the check failed at ten past, during this handoff; the hub tries the refused round again at half past.
+  t.mock.method(Date, "now", () => Date.parse("2026-11-12T12:30:00Z"));
+  const asked = { events: [{ subject: "example/app#8", receivedAt: "2026-11-12T12:00:00.000Z" }] };
+  await assert.rejects(run("example/app", asked, true), /完整检查没有通过/);
+  assert.doesNotMatch(readFileSync(calls, "utf8"), /rerun-failed-jobs/);
+});
+
+test("a check still stalled after a saved restart returns with its exact cause, marked to wait for its agent, without an error retry", async (t) => {
   startOver();
   reviewFinds([]);
   const reason =
@@ -495,19 +737,77 @@ appendFileSync(${JSON.stringify(notices)}, input + "\\n");
   assert.equal(lastStatus("delivery").description, reason);
   assert.equal(phases.at(-1), "returned");
   assert.ok(!phases.includes("retrying"));
-  const sent = readFileSync(notices, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(sent.length, 1);
-  assert.ok(sent[0].text.includes(reason));
+  // Nobody is told yet: the agent that handed it over gets the half hour to take it up.
+  assert.equal(readFileSync(notices, "utf8"), "");
   const called = readFileSync(calls, "utf8");
-  assert.match(called, /pr edit 8 --repo example\/app --remove-label deliver,deliver-review/);
+  assert.match(
+    called,
+    /pr edit 8 --repo example\/app --add-label deliver-attended --remove-label deliver,deliver-review/,
+  );
   assert.doesNotMatch(called, /pr ready/);
 });
-const dataLoss = [{ level: "挡上线", title: "数据会丢", how: "每次保存都会", text: "先修复" }];
 
-test("a failed round in between does not open a commit with findings to another review", async () => {
+test("a return no agent took up reaches the owner after half an hour, once, merged or open, and never once closed unmerged", async (t) => {
+  const notices = join(root, "late-notices.txt");
+  const notify = join(root, "notify-late.mjs");
+  writeFileSync(
+    notify,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+appendFileSync(${JSON.stringify(notices)}, input + "\\n");
+`,
+    { mode: 0o755 },
+  );
+  const reason = "审查清单已出，待负责人核实处理";
+  const waiting = [{ name: "deliver-attended" }];
+  const returned = (pr: object, id: number) => {
+    startOver();
+    writeFileSync(notices, "");
+    const failed = { id, sha: code, context: "delivery", state: "failure", description: reason };
+    writeFileSync(statuses, JSON.stringify({ ...failed, created_at: "2026-11-12T12:00:00Z" }) + "\n");
+    answers({
+      "repos/example/app/issues/8": { number: 8, labels: waiting, pull_request: {} },
+      "repos/example/app/pulls/8": { ...openPr, title: "修登录页", labels: waiting, ...pr },
+      edit: {},
+    });
+  };
+  const at = (time: string) => t.mock.method(Date, "now", () => Date.parse(time));
+
+  returned({}, 1);
+  at("2026-11-12T12:29:00Z");
+  assert.match(await run("example/app", about(8), true, { notifyCommand: notify }), /没事可做/);
+  t.mock.restoreAll();
+  assert.equal(readFileSync(notices, "utf8"), "");
+
+  at("2026-11-12T12:31:00Z");
+  assert.match(await run("example/app", about(8), true, { notifyCommand: notify }), /已转告/);
+  t.mock.restoreAll();
+  const sent = JSON.parse(readFileSync(notices, "utf8"));
+  assert.match(
+    sent.text,
+    /^example\/app 的「修登录页」被上线流程退回半小时了，交它的 Agent 一直没回来处理，需要你安排人接手。\n/,
+  );
+  assert.ok(sent.text.includes(`退回原因：${reason}`));
+  assert.match(readFileSync(calls, "utf8"), /pr edit 8 --repo example\/app --remove-label deliver-attended/);
+
+  // Merged but its release failed: still someone's to pick up.
+  returned({ state: "closed", merged_at: "2026-11-12T11:59:00Z" }, 2);
+  at("2026-11-12T12:31:00Z");
+  assert.match(await run("example/app", about(8), true, { notifyCommand: notify }), /已转告/);
+  t.mock.restoreAll();
+  assert.notEqual(JSON.parse(readFileSync(notices, "utf8")).key, sent.key);
+
+  returned({ state: "closed" }, 3);
+  at("2026-11-12T12:31:00Z");
+  assert.match(await run("example/app", about(8), true, { notifyCommand: notify }), /没事可做/);
+  t.mock.restoreAll();
+  assert.equal(readFileSync(notices, "utf8"), "");
+});
+const dataLoss = [{ level: "高", title: "数据会丢", how: "每次保存都会", text: "先修复" }];
+
+test("a failed round in between does not re-review an unanswered commit, and signing off 处理 lets the same commit proceed", async () => {
   startOver();
   reviewFinds(dataLoss);
   answers(delivering(openPr));
@@ -517,30 +817,34 @@ test("a failed round in between does not open a commit with findings to another 
   // The settings can't be read this time, and the failure goes on the delivery status over what the review wrote there.
   answers({ ...delivering(openPr), [settingsPath]: { fail: "HTTP 502" } });
   await assert.rejects(() => run("example/app", about(8), true), /HTTP 502/);
-  assert.doesNotMatch(lastStatus("delivery").description, /审查发现问题/);
-  // A review now would miss the problem, and nothing else would stand between it and the merge.
+  assert.doesNotMatch(lastStatus("delivery").description, /审查清单已出/);
+  // An unanswered commit is still blocked until the lead writes 处理：, without running a second review.
   reviewFinds([]);
   answers(delivering(openPr));
   const third = await run("example/app", about(8), true).catch((error) => error.message);
   assert.equal(timesReviewed(), 1);
   assert.equal(lastStatus("my-review").state, "failure");
-  assert.match(third, /第 1 条还没有处理/);
-  // Answering the finding without a new commit still waits for a fix.
+  assert.match(third, /第 1 条还没有写处理决定/);
+  // Once the lead signs off 不改 with a reason on the same commit, no dummy commit or second review is required.
   const written = JSON.parse(readFileSync(bodies, "utf8"));
   const key = "repos/example/app/pulls/8";
-  writeFileSync(bodies, JSON.stringify({ ...written, [key]: written[key].replace("处理：", "处理：不改") }));
+  writeFileSync(
+    bodies,
+    JSON.stringify({ ...written, [key]: written[key].replace(/处理：$/m, "处理：不改，已核实是预期行为") }),
+  );
   answers(delivering(openPr));
   const fourth = await run("example/app", about(8), true).catch((error) => error.message);
   assert.equal(timesReviewed(), 1);
-  assert.match(fourth, /修复/);
+  assert.doesNotMatch(String(fourth), /第 1 条|审查清单已出|恢复.*审查记录/);
+  assert.match(readFileSync(calls, "utf8"), /actions\/workflows\/check\.yml\/runs/);
 });
-test("a suggestion alone is recorded and doesn't hold the change back", async () => {
+test("a low-risk finding alone is recorded for reference and does not pause delivery", async () => {
   startOver();
-  reviewFinds([{ level: "建议", title: "可以更好", how: "两个人同一秒改同一行时", text: "后写的盖掉先写的" }]);
+  reviewFinds([{ level: "低", title: "可以更好", how: "两个人同一秒改同一行时", text: "后写的盖掉先写的" }]);
   answers(delivering(openPr));
   const result = await run("example/app", about(8), true).catch((error) => error.message);
   assert.equal(timesReviewed(), 1);
-  assert.doesNotMatch(String(result), /审查发现问题/);
+  assert.doesNotMatch(String(result), /审查清单已出/);
   assert.match(JSON.parse(readFileSync(bodies, "utf8"))["repos/example/app/pulls/8"], /可以更好/);
   assert.notEqual(lastStatus("my-review")?.state, "failure");
 });
@@ -558,4 +862,142 @@ test("a failed release is a plain failure", async () => {
   await assert.rejects(() => run("example/app", about(8), true), /发布没有通过/);
   assert.equal(lastStatus("delivery").state, "failure");
   assert.equal(timesReviewed(), 0);
+});
+
+test("ETag 304 responses reuse cached bodies and merge lock serializes callers while reclaiming dead PIDs", async () => {
+  const { parseIncludedHttp, readCached, writeCached } = await import("../plugins/delivery/etag.ts");
+  const { createMergeLock } = await import("../plugins/delivery/merge-lock.ts");
+  const cacheDir = join(root, "etag-cache");
+  const http200 = parseIncludedHttp('HTTP/2.0 200 OK\r\nETag: "abc123"\r\n\r\n{"ok":true}');
+  assert.equal(http200?.status, 200);
+  assert.equal(http200?.headers.get("etag"), '"abc123"');
+  writeCached("repos/example/app/pulls/1", http200!.headers.get("etag")!, http200!.body, cacheDir);
+  assert.equal(readCached("repos/example/app/pulls/1", cacheDir)?.body, '{"ok":true}');
+  assert.equal(parseIncludedHttp('{"plain":true}'), null);
+
+  const lockRoot = join(root, "locks");
+  const staleDir = join(lockRoot, "example--app.lock");
+  mkdirSync(staleDir, { recursive: true });
+  writeFileSync(join(staleDir, "owner.json"), JSON.stringify({ pid: 99999999, at: Date.now() }));
+  const lock = createMergeLock("example/app", lockRoot);
+  const trace: string[] = [];
+  await Promise.all([
+    lock(async () => {
+      trace.push("a:in");
+      await new Promise((r) => setTimeout(r, 60));
+      trace.push("a:out");
+    }),
+    lock(async () => {
+      trace.push("b:in");
+      trace.push("b:out");
+    }),
+  ]);
+  assert.equal(trace[0].slice(0, 1), trace[1].slice(0, 1));
+  assert.equal(trace[2].slice(0, 1), trace[3].slice(0, 1));
+  assert.notEqual(trace[0].slice(0, 1), trace[2].slice(0, 1));
+});
+
+test("a merge lock owner cannot release a replacement lock", async () => {
+  const { createMergeLock } = await import("../plugins/delivery/merge-lock.ts");
+  const lockRoot = join(root, "replacement-lock");
+  const lockDir = join(lockRoot, "example--app.lock");
+  const ownerFile = join(lockDir, "owner.json");
+  const lock = createMergeLock("example/app", lockRoot);
+
+  await lock(async () => {
+    const owner = JSON.parse(readFileSync(ownerFile, "utf8"));
+    assert.equal(typeof owner.token, "string");
+    rmSync(lockDir, { recursive: true });
+    mkdirSync(lockDir);
+    writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: "replacement" }));
+  });
+
+  assert.equal(JSON.parse(readFileSync(ownerFile, "utf8")).token, "replacement");
+  rmSync(lockDir, { recursive: true });
+});
+
+test("waiters that find a dead owner's merge lock at the same moment still take it one at a time", async () => {
+  const lockRoot = join(root, "contended-lock");
+  const staleDir = join(lockRoot, "example--app.lock");
+  mkdirSync(staleDir, { recursive: true });
+  writeFileSync(join(staleDir, "owner.json"), JSON.stringify({ pid: 99999999, at: Date.now() }));
+  const trace = join(root, "contended-trace.txt");
+  writeFileSync(trace, "");
+  const waiter = join(root, "contended-waiter.mjs");
+  writeFileSync(
+    waiter,
+    `import { appendFileSync } from "node:fs";
+const [lib, lockRoot, trace, start] = process.argv.slice(2);
+const { createMergeLock } = await import(lib);
+const lock = createMergeLock("example/app", lockRoot);
+while (Date.now() < Number(start)) {}
+await lock(async () => {
+  appendFileSync(trace, "in\\n");
+  await new Promise((done) => setTimeout(done, 30));
+  appendFileSync(trace, "out\\n");
+});
+`,
+  );
+  const lib = pathToFileURL(join(import.meta.dirname, "../plugins/delivery/merge-lock.ts")).href;
+  const start = String(Date.now() + 1500);
+  const exits = await Promise.all(
+    Array.from(
+      { length: 8 },
+      () =>
+        new Promise<number | null>((done) =>
+          spawn(process.execPath, ["--disable-warning=ExperimentalWarning", waiter, lib, lockRoot, trace, start], {
+            stdio: "inherit",
+          }).on("exit", done),
+        ),
+    ),
+  );
+  assert.deepEqual(exits, Array(8).fill(0));
+  assert.equal(readFileSync(trace, "utf8"), "in\nout\n".repeat(8));
+});
+
+test("github and pages handle real gh api exit code 1 with HTTP 304 Not Modified from cache", async () => {
+  const cacheDir = join(root, "etag-304-exit1");
+  answers({
+    "repos/example/app/issues?state=open&labels=deliver&per_page=100": {
+      raw: 'HTTP/2.0 200 OK\nEtag: W/"v1"\r\n\r\n[{"number":107}]',
+    },
+  });
+  assert.deepEqual(pages("example/app", "issues?state=open&labels=deliver&per_page=100", cacheDir), [{ number: 107 }]);
+  answers({
+    "repos/example/app/issues?state=open&labels=deliver&per_page=100": {
+      raw: 'HTTP/2.0 304 Not Modified\nEtag: "v1"\r\n\r\n',
+      stderr: "gh: HTTP 304",
+      exitCode: 1,
+    },
+  });
+  assert.deepEqual(pages("example/app", "issues?state=open&labels=deliver&per_page=100", cacheDir), [{ number: 107 }]);
+  assert.match(readFileSync(calls, "utf8"), /If-None-Match: W\/"v1"/);
+
+  const api = github("example/app", cacheDir);
+  answers({
+    "repos/example/app/pulls/107": {
+      raw: 'HTTP/2.0 200 OK\nEtag: "p1"\r\n\r\n{"number":107,"state":"open"}',
+    },
+  });
+  assert.equal((await api("pulls/107")).number, 107);
+  answers({
+    "repos/example/app/pulls/107": {
+      raw: "",
+      stderr: "gh: HTTP 304",
+      exitCode: 1,
+    },
+  });
+  assert.equal((await api("pulls/107")).number, 107);
+});
+
+test("enableAuto falls back to direct squash merge when GitHub GraphQL reports unstable or clean status", async () => {
+  answers({
+    merge: { fail: "GraphQL: Pull request Pull request is in unstable status (enablePullRequestAutoMerge)" },
+    "repos/example/app/pulls/8/merge": { merged: true },
+  });
+  const io = ioIn("unstable-auto", { autoMerge: true });
+  await io.enableAuto!(openPr);
+  const called = readFileSync(calls, "utf8");
+  assert.match(called, /pr merge 8 --repo example\/app --auto --squash/);
+  assert.match(called, /api repos\/example\/app\/pulls\/8\/merge --method PUT/);
 });

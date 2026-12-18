@@ -3,8 +3,20 @@
 // fail on a copy it had moved.
 import { spawnSync } from "node:child_process";
 
-const PUBLISHED = "https://github.com/KKKKhazix/agent-autoloop.git";
+const PUBLISHED_PATH = "KKKKhazix/agent-autoloop";
 const RELEASE = /refs\/tags\/(v(\d+)\.(\d+)\.(\d+))$/;
+
+function publishedRemote(remote: string) {
+  const normalized = remote
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "");
+  return [
+    `https://github.com/${PUBLISHED_PATH}`,
+    `git@github.com:${PUBLISHED_PATH}`,
+    `ssh://git@github.com/${PUBLISHED_PATH}`,
+  ].includes(normalized);
+}
 
 function git(root: string, ...args: string[]) {
   const done = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -14,7 +26,7 @@ function git(root: string, ...args: string[]) {
 
 function latestRelease(root: string) {
   const origin = spawnSync("git", ["-C", root, "config", "--get", "remote.origin.url"], { encoding: "utf8" });
-  if (origin.stdout?.trim() !== PUBLISHED) return null;
+  if (!publishedRemote(origin.stdout ?? "")) return null;
   const releases = git(root, "ls-remote", "--refs", "--tags", "origin", "v*")
     .split("\n")
     .flatMap((line) => {

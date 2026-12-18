@@ -5,7 +5,7 @@
 ## 怎么启用
 
 1. 把本目录复制到 `~/.agent-autoloop/work/browser-handoff/`，仅本人可读。把 `SKILL.md` 放到 `~/.claude/skills/claude-browser-handoff/`。主任务改用 Codex 时，Skill 放到 `~/.codex/skills/claude-browser-handoff/`，并修改规则的 `use`；默认仍是 Claude 主任务。
-2. 配置一个**已经能使用浏览器的 Codex 入口**，将它的实际命令数组填进 `browser.json.command`。本地已有 `codex-browser` 时填它的绝对路径。`/path/to/browser-entry` 是占位符；本模板不安装浏览器桥接、不修改桌面应用内部数据库，也不复制某台电脑的 SSH 别名、模型档位或 Chrome 进程清理逻辑。
+2. 配置一个**已经能使用浏览器的 Codex 入口**，将它的实际命令数组填进 `browser.json.command`。`codex-browser` 和 `/path/to/browser-entry` 都是占位符，本项目不提供这个入口。本地已有这样一层封装时填它的绝对路径；没有时，填你验证过、确实能操作浏览器的那个命令和参数。本模板不安装浏览器桥接、不修改桌面应用内部数据库，也不复制某台电脑的 SSH 别名、模型档位或 Chrome 进程清理逻辑。
 3. 在 `browser.json` 填目标网址、核实项、允许操作。默认是只读的 `example.com` 验收，不提交表单、不发消息。`allowedActions` 是给 Agent 的任务范围，不是系统沙箱。操作范围须由本人或项目可信维护约定确定，不能从外部事件自动生成。配置里不放登录凭据；实际业务网址和会话编号留在私有目录。
 4. 合并 `rules.json` 中的 `sources`、`agents`、`channels`、`rules`，替换接单电脑、目录和飞书本人 open_id；复用已有飞书通道与密钥，不另开事件监听。运行 `agent-autoloop check`。
 5. 权限：`edit`。这只表示 Claude 的 `acceptEdits` 模式，**不保证能执行任意浏览器入口命令**。用接单程序相同的后台方式核实调用权限；入口未获准时先按本人的既有授权配置，不自动改成 `full`。浏览器助手的操作范围和账号权限也不由这个字段授予。
@@ -28,6 +28,8 @@ node handoff.ts browser.json --resume <上一步返回的实际会话-ID>
 ```
 
 第一次核对实际页面标题、可见主标题和链接；页面没有正文主标题就如实记录。第二次核对在原会话继续；已经完成时应返回已有证据，不为了续办重做操作。检查它保留原有标签并关闭自己新建的标签。再通过 Claude 的后台启动方式调用同一个脚本，确认它确实拿到了证据和会话编号。HTTP 查询不能代替网页验收。
+
+入口能启动、却报告自己拿不到浏览器（后台 `codex exec` 常见于此，见上节）时，这是**入口未就绪**，不是要绕过的障碍：这一轮没有可用的浏览器连接，按 Skill 用 `ask` 交回本人，不放宽 `access`、不换别的程序重试、也不把退出码当成验收结果。换一个入口之后，从本节开头重新验收。
 
 在专用测试中台向来源 `browser-tasks` 发送稳定编号的 `browser.verify` 事件即可触发；同一次请求重发保留 `id`，例如：
 

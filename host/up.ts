@@ -1,7 +1,8 @@
 // Everything this machine does, in one process: the hub, the worker and its channels, whichever config.json says. They
 // speak the same protocol to each other here as they would across the world. A stop leaves agents running: they're
 // detached, and the worker finds them again when it's back.
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadChannel } from "./channels.ts";
 import { cantListen, parseListen, readConfig, type ChannelConfig } from "./config.ts";
@@ -15,16 +16,78 @@ const log = (who: string) => (line: string) => console.log(`${new Date().toISOSt
 
 /** Only one of these per install: a second would take work beside the first. */
 function lock() {
-  const running = runningUp();
-  // Its own number is what was left behind: pid 1 every time in a container, and a matter of luck after a restart.
-  if (running !== null && running !== process.pid) throw new Error(`已经在跑了（进程 ${running}）`);
   const file = path.join(HOME, "up.pid");
-  writeFileSync(file, String(process.pid));
-  return () => {
+  const owner = String(process.pid);
+  const release = (held: string, expected: string) => {
     try {
-      unlinkSync(file);
+      if (readFileSync(held, "utf8") === expected) unlinkSync(held);
     } catch {}
   };
+  const unlock = () => release(file, owner);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+
+  while (true) {
+    const running = runningUp();
+    if (running !== null) {
+      // Its own number is what was left behind: pid 1 every time in a container, and a matter of luck after a restart.
+      if (running === process.pid) return unlock;
+      throw new Error(`已经在跑了（进程 ${running}）`);
+    }
+    try {
+      writeFileSync(file, owner, { flag: "wx" });
+      return unlock;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const occupied = runningUp();
+    if (occupied !== null) {
+      if (occupied === process.pid) return unlock;
+      throw new Error(`已经在跑了（进程 ${occupied}）`);
+    }
+
+    // A crashed process may leave up.pid behind. Only one new process may remove the exact stale value it observed;
+    // otherwise two simultaneous recoveries could delete the new lock one of them just acquired.
+    let stale: string;
+    try {
+      stale = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const reclaim = `${file}.reclaim-${createHash("sha256").update(stale).digest("hex")}`;
+    try {
+      writeFileSync(reclaim, owner, { flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        const reclaimer = readFileSync(reclaim, "utf8");
+        // A claim is held for one look at a process. One older than a minute was left by a crash, and its number may be
+        // someone else's by now, after a restart: waiting on it would keep this from ever starting.
+        let left = Math.abs(Date.now() - statSync(reclaim).mtimeMs) > 60_000;
+        try {
+          process.kill(Number(reclaimer), 0);
+        } catch (signalError) {
+          if ((signalError as NodeJS.ErrnoException).code === "ESRCH") left = true;
+        }
+        if (left) release(reclaim, reclaimer);
+      } catch {}
+      Atomics.wait(pause, 0, 0, 10);
+      continue;
+    }
+    try {
+      const recovered = runningUp();
+      if (recovered !== null) {
+        if (recovered === process.pid) return unlock;
+        throw new Error(`已经在跑了（进程 ${recovered}）`);
+      }
+      // Checked last, right before removing it: a claim taken over above may have let another start in the meantime.
+      if (readFileSync(file, "utf8") !== stale) continue;
+      unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    } finally {
+      release(reclaim, owner);
+    }
+  }
 }
 
 /** secrets.env: what an adapter needs to check a webhook, kept out of rules.json. */

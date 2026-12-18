@@ -1,7 +1,8 @@
 // GitLab webhooks. Failure modes: a wrong or missing token is taken; the action isn't in the event's type; a retried
 // delivery counts twice; a later event on the same merge request is dropped as a duplicate of an earlier one;
 // comments on different issues or merge requests collapse into the same repository-wide subject; a description or title
-// long enough to be capped is cut through the middle of a character, so its last glyph reaches the agent as garbage.
+// long enough to be capped is cut through the middle of a character, so its last glyph reaches the agent as garbage; a
+// project path long enough to be cut puts different merge requests, or sibling projects, under one subject.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import gitlab from "../plugins/gitlab/source.ts";
@@ -120,4 +121,25 @@ test("gitlab: a wrong or missing token is refused", () => {
   assert.throws(() => gitlab({ headers: { "x-gitlab-token": "wrong-secret" }, body, secret }), /signature/);
   assert.throws(() => gitlab({ headers: {}, body, secret }), /signature/);
   assert.throws(() => gitlab({ headers: headers(), body, secret: "" }), /signature/);
+});
+
+test("gitlab: a long project path keeps each merge request's number whole and apart", () => {
+  const subject = (path: string, iid?: number) => {
+    const body = JSON.stringify({
+      object_kind: iid ? "merge_request" : "push",
+      object_attributes: iid ? { action: "open", iid } : {},
+      project: { path_with_namespace: path },
+    });
+    return gitlab({ headers: headers(), body, secret })[0].subject;
+  };
+  const group = "group/" + "sub/".repeat(22);
+  assert.equal(subject(group + "a", 42), `${group}a#42`);
+  const subjects = [subject(group + "app", 123), subject(group + "app", 124), subject(group + "api", 123)];
+  assert.equal(new Set(subjects).size, 3, subjects.join(" "));
+  for (const one of subjects) assert.ok(one.length <= 100, one);
+  assert.match(subjects[0], /#123$/);
+  // Without a number, sibling projects whose paths share their first hundred characters stay apart as well.
+  const pushes = [subject(group + "x".repeat(20) + "-app"), subject(group + "x".repeat(20) + "-api")];
+  assert.notEqual(pushes[0], pushes[1]);
+  for (const one of pushes) assert.ok(one.length <= 100, one);
 });

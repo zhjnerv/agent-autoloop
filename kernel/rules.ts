@@ -10,7 +10,15 @@ type AgentOptions = {
   program?: string;
   timeout?: number;
 };
-export type Agent = AgentOptions & { name: string; worker: string; use: string; access: Access; maxActive?: number };
+export type Agent = AgentOptions & {
+  name: string;
+  worker: string;
+  use: string;
+  access: Access;
+  maxActive?: number;
+  /** Another agent that takes this one's work while it is held at its usage limit. */
+  fallback?: string;
+};
 export type Channel = { name: string; answerers?: string[]; links?: boolean };
 export type Tell = "always" | "needed" | "never";
 type EventFilter = { source: string; types: string[] };

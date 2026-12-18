@@ -34,16 +34,29 @@ function resolved(file: string): string | null {
 export function permission(turn: Pick<Turn, "access" | "cwd">, params: any) {
   const tool = params.toolCall ?? {};
   const inside = (location: any) => {
-    if (typeof location.path !== "string" || !isAbsolute(location.path)) return false;
+    if (!location || typeof location !== "object" || typeof location.path !== "string" || !isAbsolute(location.path))
+      return false;
     const target = resolved(location.path);
     if (target === null) return false;
     const path = relative(realpathSync(turn.cwd), target);
     return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
   };
   const editsInside =
-    turn.access === "edit" && tool.kind === "edit" && tool.locations?.length > 0 && tool.locations.every(inside);
+    turn.access === "edit" &&
+    tool.kind === "edit" &&
+    Array.isArray(tool.locations) &&
+    tool.locations.length > 0 &&
+    tool.locations.every(inside);
   const allowed = turn.access === "full" || tool.kind === "read" || tool.kind === "search" || editsInside;
-  const option = params.options?.find((option: any) => option.kind === (allowed ? "allow_once" : "reject_once"));
+  const options = params.options;
+  const valid =
+    Array.isArray(options) &&
+    options.every(
+      (option: any) =>
+        option && typeof option === "object" && typeof option.kind === "string" && typeof option.optionId === "string",
+    );
+  if (!valid) return { outcome: "cancelled" };
+  const option = options.find((option: any) => option.kind === (allowed ? "allow_once" : "reject_once"));
   return option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" };
 }
 
@@ -139,11 +152,43 @@ export async function bridge(turn: Turn) {
     const method = can?.loadSession ? "session/load" : can?.sessionCapabilities?.resume ? "session/resume" : null;
     try {
       if (!method) throw new Refused("这个 ACP Agent 不支持恢复会话");
-      await rpc(method, { sessionId: session, cwd: turn.cwd, mcpServers: [] });
+      return await rpc(method, { sessionId: session, cwd: turn.cwd, mcpServers: [] });
     } catch (error) {
       if (error instanceof Refused) console.log(JSON.stringify({ started: false }));
       throw error;
     }
+  };
+  // A model or level the agent doesn't offer would run the turn on another; one that offers no choice runs as it did.
+  const choose = async (offered: any) => {
+    let options: any[] = Array.isArray(offered?.configOptions) ? offered.configOptions : [];
+    const values = (category: string) => {
+      const option = options.find((option) => option?.category === category && Array.isArray(option.options));
+      const items =
+        option?.options.flatMap((item: any) => (Array.isArray(item?.options) ? item.options : [item])) ?? [];
+      return {
+        id: option?.id,
+        values: items.map((item: any) => item?.value).filter((value: any) => typeof value === "string"),
+      };
+    };
+    const set = async (category: string, value: string, what: string, whole: string[] = []) => {
+      const { id, values: offeredValues } = values(category);
+      if (whole.includes(value)) return rpc("session/set_model", { sessionId: session, modelId: value });
+      if (id !== undefined && offeredValues.includes(value)) {
+        return rpc("session/set_config_option", { sessionId: session, configId: id, value });
+      }
+      const choices = [...new Set([...whole, ...offeredValues])];
+      // What's wrong comes last: a card shows only the end of a long reason.
+      if (choices.length)
+        throw new Error(`ACP Agent 可选的${what}有：${choices.join("、")}；规则写的「${value}」不在里面`);
+    };
+    const models: any[] = Array.isArray(offered?.models?.availableModels) ? offered.models.availableModels : [];
+    const whole = models.map((model) => model?.modelId).filter((id) => typeof id === "string");
+    if (turn.model) {
+      const updated = await set("model", turn.model, "模型", whole);
+      // Switching models can change both the level choices and their option id. Older agents return no list.
+      if (Array.isArray(updated?.configOptions)) options = updated.configOptions;
+    }
+    if (turn.effort) await set("thought_level", turn.effort, "思考深度");
   };
   const stop = () => child.kill("SIGTERM");
   process.on("SIGTERM", stop);
@@ -151,14 +196,17 @@ export async function bridge(turn: Turn) {
     const clientInfo = { name: "agent-autoloop", version: versionName() };
     const init = await rpc("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo });
     if (init.protocolVersion !== 1) throw new Error(`不支持 ACP 版本 ${init.protocolVersion}`);
+    let offered: any;
     if (turn.resume) {
       session = turn.resume;
-      await goOn(init.agentCapabilities);
+      offered = await goOn(init.agentCapabilities);
     } else {
-      const { sessionId } = await rpc("session/new", { cwd: turn.cwd, mcpServers: [] });
+      offered = await rpc("session/new", { cwd: turn.cwd, mcpServers: [] });
+      const sessionId = offered?.sessionId;
       if (typeof sessionId !== "string" || !sessionId) throw new Error("ACP 没有返回会话编号");
       session = sessionId;
     }
+    await choose(offered);
     // Before the prompt goes: the agent can start on it at once, and this has to be there if the bridge is killed then.
     console.log(JSON.stringify({ session, started: true }));
     collecting = true;

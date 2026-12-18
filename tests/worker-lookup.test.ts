@@ -57,7 +57,7 @@ function workerThatReports(results: any[], job: any, now: () => number = Date.no
       started: async () => ({}),
       result: async (_run: number, _token: string, body: unknown) => {
         results.push(body);
-        return {};
+        return { rejected: [] };
       },
     } as any,
   });
@@ -233,7 +233,7 @@ function idleWorker(results: any[]) {
       started: async () => ({}),
       result: async (_run: number, _token: string, body: unknown) => {
         results.push(body);
-        return {};
+        return { rejected: [] };
       },
     } as any,
   });

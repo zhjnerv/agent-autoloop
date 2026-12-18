@@ -46,11 +46,36 @@ const cli = async (...args: string[]) =>
   ).stdout;
 
 test("explain lists rules, agents, channels and next runs, but no prompt or skill text", () => {
-  const lines = explainRules(fixture, at(0), "UTC").join("\n");
-  for (const words of ["意见", "feedback.*", "a1", "权限 edit", "chat", "回答人 me", "每天 09:00", "下次", "巡检"])
+  const given = JSON.parse(fixture);
+  // An Agent that hands its work over at its usage limit, and a task elsewhere that can ask: both say so on their line.
+  given.agents.a1.fallback = "a2";
+  given.elsewhere[0].cwd = "~/z";
+  given.elsewhere[0].skill = "s";
+  const lines = explainRules(JSON.stringify(given), at(0), "UTC").join("\n");
+  for (const words of [
+    "意见",
+    "feedback.*",
+    "a1",
+    "权限 edit",
+    "chat",
+    "回答人 me",
+    "每天 09:00",
+    "下次",
+    "巡检",
+    "组 notes",
+    "通知 always",
+    "通知 never",
+    "有 Skill",
+    "可发 app feedback.new",
+    "，带链接",
+    "用量到上限时交给 a2",
+    "回答后交给 甲 在 ~/z 接着做",
+  ])
     assert.ok(lines.includes(words), words + "\n" + lines);
   for (const privateText of ["按手册做。", "处理告警。", "记下来。", "写早报。"])
     assert.ok(!lines.includes(privateText), privateText);
+  // A rule whose group is its own name, and one whose tell is the default, say neither: the line carries what differs.
+  assert.ok(!lines.includes("组 早报") && !lines.includes("通知 needed"), lines);
 });
 
 test("explain shows a rule's channels, and can read a draft file", async () => {
@@ -89,6 +114,12 @@ test("a dry run says which rules would take the event, and doesn't need a hub", 
   const alerts = previewEvent(fixture, "ops", { id: "2", type: "alert.raised" }, at(0), "UTC").join("\n");
   assert.ok(alerts.includes("告警 → a2") && alerts.includes("告警也记一笔 → a1"), alerts);
   assert.match(previewEvent(fixture, "app", { id: "3", type: "else.new" }, at(0), "UTC").join("\n"), /没有规则接/);
+  // A source the file registers is not called unregistered, and one it doesn't is: the line says which.
+  assert.match(
+    previewEvent(fixture, "nowhere", { id: "5", type: "x.y" }, at(0), "UTC").join("\n"),
+    /来源 nowhere 没有登记/,
+  );
+  assert.doesNotMatch(previewEvent(fixture, "app", { id: "6", type: "x.y" }, at(0), "UTC").join("\n"), /没有登记/);
   assert.throws(() => previewEvent(fixture, "app", { id: "4", type: "not a type" }, at(0), "UTC"), InputError);
 });
 

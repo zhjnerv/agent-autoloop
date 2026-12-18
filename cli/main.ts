@@ -1,7 +1,17 @@
 // The command line: what a person, or their Agent, types.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -121,66 +131,95 @@ const RESTORE_USAGE = `用法：agent-autoloop restore <目录> [--yes]
 
 恢复会替换本机的数据库、主密钥、配置、规则和 secrets.env；先停掉中台，--yes 跳过确认。`;
 
+type CommandSyntax = { flags: string[]; positionals: number | Record<string, number>; usage: string };
+
 /** What each command reads besides its own words, and how to use it. */
-const TAKES: Record<string, { flags: string[]; usage: string }> = {
-  add: { flags: [], usage: "用法：agent-autoloop add <git 地址>" },
-  answer: { flags: ["text"], usage: "用法：agent-autoloop answer <卡片> [序号] [--text 别的想法]" },
+const TAKES: Record<string, CommandSyntax> = {
+  add: { flags: [], positionals: 1, usage: "用法：agent-autoloop add <git 地址>" },
+  answer: { flags: ["text"], positionals: 2, usage: "用法：agent-autoloop answer <卡片> [序号] [--text 别的想法]" },
   ask: {
     flags: ["task"],
+    positionals: 0,
     usage: `用法：agent-autoloop ask --task <定时任务名>，问题从标准输入读：
   { "title": "…", "text": "…", "options": ["…", "…"], "recommend": 0, "about": "留给接着做的", "key": "这件事的固定名字" }
 rules.json 里这个定时任务要写 cwd；你答了，中台叫醒它的 Agent 在 cwd 照 skill、prompt 接着做。`,
   },
-  backup: { flags: [], usage: "用法：agent-autoloop backup [目录]" },
-  check: { flags: [], usage: "用法：agent-autoloop check [文件]" },
-  conformance: { flags: ["config"], usage: "用法：agent-autoloop conformance <测试中台地址> --config <测试凭据文件>" },
-  doctor: { flags: [], usage: "用法：agent-autoloop doctor" },
+  backup: { flags: [], positionals: 1, usage: "用法：agent-autoloop backup [目录]" },
+  check: { flags: [], positionals: 1, usage: "用法：agent-autoloop check [文件]" },
+  conformance: {
+    flags: ["config"],
+    positionals: 1,
+    usage: "用法：agent-autoloop conformance <测试中台地址> --config <测试凭据文件>",
+  },
+  doctor: { flags: [], positionals: 0, usage: "用法：agent-autoloop doctor" },
   emit: {
     flags: ["dry-run", "subject", "summary", "detail", "link", "id", "key"],
+    positionals: 1,
     usage:
       "用法：agent-autoloop emit <类型> [--dry-run] [--subject x] [--summary x] [--detail x] [--link x] [--id x] [--key 来源密钥]",
   },
-  init: { flags: ["agent", "command", "port", "no-service"], usage: INIT_USAGE },
+  help: { flags: [], positionals: 0, usage: HELP },
+  init: { flags: ["agent", "command", "port", "no-service"], positionals: 0, usage: INIT_USAGE },
   join: {
     flags: ["worker", "key", "no-service"],
+    positionals: 1,
     usage: "用法：agent-autoloop join <中台地址> --worker <名字> --key <密钥> [--no-service]",
   },
   key: {
     flags: [],
+    positionals: { list: 1, new: 3, remove: 3 },
     usage: `用法：agent-autoloop key new <source|worker|channel|owner> <名字>
       agent-autoloop key list
       agent-autoloop key remove <种类> <名字>`,
   },
-  mcp: { flags: [], usage: "用法：agent-autoloop mcp" },
+  mcp: { flags: [], positionals: 0, usage: "用法：agent-autoloop mcp" },
   pause: {
     flags: ["reason", "until"],
+    positionals: 1,
     usage: "用法：agent-autoloop pause <规则> [--reason 原因] [--until 时间]",
   },
   // Only its first word is read as anything: the rest is a result in someone's own words, dashes and all.
-  resolve: { flags: [], usage: "用法：agent-autoloop resolve <卡片> <结果>" },
-  restore: { flags: ["yes"], usage: RESTORE_USAGE },
-  resume: { flags: [], usage: "用法：agent-autoloop resume <规则>" },
+  resolve: { flags: [], positionals: 1, usage: "用法：agent-autoloop resolve <卡片> <结果>" },
+  restore: { flags: ["yes"], positionals: 1, usage: RESTORE_USAGE },
+  resume: { flags: [], positionals: 1, usage: "用法：agent-autoloop resume <规则>" },
   replay: {
     flags: ["since"],
+    positionals: 1,
     usage: "用法：agent-autoloop replay <规则> --since <时间>（恢复时打印的就是这条命令）",
   },
-  rules: { flags: [], usage: "用法：agent-autoloop rules explain [文件]" },
-  runs: { flags: ["before", "json"], usage: RUNS_USAGE },
-  wakeups: { flags: ["limit", "json"], usage: "用法：agent-autoloop wakeups [规则] [--limit 正整数] [--json]" },
-  run: { flags: ["subject", "reason"], usage: "用法：agent-autoloop run <规则> [--subject 对象] [--reason 说明]" },
-  service: { flags: [], usage: "用法：agent-autoloop service install|remove" },
-  status: { flags: ["json"], usage: STATUS_USAGE },
-  stop: { flags: [], usage: "用法：agent-autoloop stop <第几轮>" },
-  tell: { flags: ["task"], usage: "用法：agent-autoloop tell <编号> [--task 定时任务名]，内容从标准输入读" },
-  try: { flags: [], usage: TRY_USAGE },
-  uninstall: { flags: ["yes"], usage: UNINSTALL_USAGE },
-  up: { flags: [], usage: "用法：agent-autoloop up" },
-  update: { flags: [], usage: UPDATE_USAGE },
-  why: { flags: ["json"], usage: "用法：agent-autoloop why <第几轮> [--json]" },
+  rules: { flags: [], positionals: 2, usage: "用法：agent-autoloop rules explain [文件]" },
+  runs: { flags: ["before", "json"], positionals: 1, usage: RUNS_USAGE },
+  wakeups: {
+    flags: ["limit", "json"],
+    positionals: 1,
+    usage: "用法：agent-autoloop wakeups [规则] [--limit 正整数] [--json]",
+  },
+  run: {
+    flags: ["subject", "reason"],
+    positionals: 1,
+    usage: "用法：agent-autoloop run <规则> [--subject 对象] [--reason 说明]",
+  },
+  service: { flags: [], positionals: 1, usage: "用法：agent-autoloop service install|remove" },
+  status: { flags: ["json"], positionals: 0, usage: STATUS_USAGE },
+  stop: { flags: [], positionals: 1, usage: "用法：agent-autoloop stop <第几轮>" },
+  tell: {
+    flags: ["task"],
+    positionals: 1,
+    usage: "用法：agent-autoloop tell <编号> [--task 定时任务名]，内容从标准输入读",
+  },
+  try: { flags: [], positionals: 0, usage: TRY_USAGE },
+  uninstall: { flags: ["yes"], positionals: 0, usage: UNINSTALL_USAGE },
+  up: { flags: [], positionals: 0, usage: "用法：agent-autoloop up" },
+  update: { flags: [], positionals: 0, usage: UPDATE_USAGE },
+  why: { flags: ["json"], positionals: 1, usage: "用法：agent-autoloop why <第几轮> [--json]" },
+  "--help": { flags: [], positionals: 0, usage: HELP },
+  "-h": { flags: [], positionals: 0, usage: HELP },
+  "--version": { flags: [], positionals: 0, usage: "用法：agent-autoloop --version" },
 };
 
 type Flags = Record<string, string | true>;
 const BOOLEAN_FLAGS = new Set(["dry-run", "json", "no-service", "yes"]);
+const WORDS_FLAGS = new Set(["detail", "link", "reason", "subject", "summary", "text"]);
 
 function flags(args: string[]) {
   const named: Flags = {};
@@ -212,16 +251,26 @@ const fail = (words: string): never => {
  * Stops at a flag the command doesn't read. A misspelt --port would otherwise install with the default in silence, and
  * --help would install at all.
  */
-function refuseUnknownFlags(args: string[], { flags: known, usage }: { flags: string[]; usage: string }) {
+function refuseUnknownFlags(args: string[], { flags: known, positionals, usage }: CommandSyntax) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(usage);
     process.exit(0);
   }
-  const { named } = flags(args);
+  const { named, rest } = flags(args);
   const unknown = Object.keys(named).filter((name) => !known.includes(name));
   if (unknown.length) fail(`不认识的参数：${unknown.map((name) => `--${name}`).join("、")}\n\n${usage}`);
   const badBool = Object.entries(named).find(([name, value]) => BOOLEAN_FLAGS.has(name) && value !== true);
   if (badBool) fail(`--${badBool[0]} 不接参数值\n\n${usage}`);
+  // Words of someone's own may be empty, as a script passing an empty variable makes them; a setting may not.
+  const missing = Object.entries(named).find(
+    ([name, value]) => !BOOLEAN_FLAGS.has(name) && (value === true || (value === "" && !WORDS_FLAGS.has(name))),
+  );
+  if (missing) fail(`--${missing[0]} 要写参数值\n\n${usage}`);
+  const short = rest.find((word) => /^-[^-]/.test(word));
+  if (short) fail(`不认识的参数：${short}\n\n${usage}`);
+  const allowed = typeof positionals === "number" ? positionals : (positionals[rest[0]] ?? 0);
+  const extra = rest.slice(allowed);
+  if (extra.length) fail(`不认识的参数：${extra.join("、")}\n\n${usage}`);
 }
 
 const client = (key: string, config = readConfig()) => hubClient(config.url, key);
@@ -311,12 +360,14 @@ async function agentsToUse(named: Flags, worker: string) {
     if (!words?.length) return fail(`--command 里有没配对的引号：${command}`);
     // Found now, or every run of every rule fails later with the install long said to be done.
     const [first] = words;
-    const there = /[\\/]/.test(first)
-      ? existsSync(path.resolve(first))
+    const pathLike = /[\\/]/.test(first);
+    const program = pathLike ? path.resolve(first) : first;
+    const there = pathLike
+      ? existsSync(program)
       : // Where the rule will look, not where a built-in Agent may also look: a rule's command runs in a login shell.
         /^[\w.+@-]+$/.test(first) && Boolean(onPath(first));
     if (!there) return fail(`找不到 ${first}：先装好它，或者在 --command 里写它的完整路径。`);
-    agents.agent = { name: "Agent", worker, use: "command", command: words };
+    agents.agent = { name: "Agent", worker, use: "command", command: [program, ...words.slice(1)] };
     return agents;
   }
   const wanted = text(named.agent);
@@ -431,7 +482,15 @@ async function join(args: string[]) {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-type Card = { id: number; kind: string; title: string; text: string; options: string[]; recommend: number | null };
+type Card = {
+  id: number;
+  rule: string;
+  kind: string;
+  title: string;
+  text: string;
+  options: string[];
+  recommend: number | null;
+};
 
 function showCard(card: Card) {
   console.log(`\n【${card.kind === "ask" ? "等你决定" : "要你留意"}】#${card.id} ${card.title}`);
@@ -461,10 +520,14 @@ async function tryIt() {
   // A hub that can't be reached is said just below, when the event doesn't go through.
   const before = await owner.state().catch(() => ({ runs: [] }));
   const attempts = attemptsOf(before.runs);
-  await client(config.source.key, config)
+  const { routed, paused } = await client(config.source.key, config)
     .event({ id: `try-${stamp}`, type: "try.start", subject: `#${stamp}` })
     .catch((error) => fail(`连不上中台（${error.message}）：先 agent-autoloop up 或 agent-autoloop service install`));
-  const retrying = waitingRetry(before.runs);
+  if (!routed.length) {
+    if (paused?.length) return fail(`试跑规则暂停中：${paused.join("、")}。恢复后再试。`);
+    return fail("没有规则接 try.start 事件。检查试跑规则后再试。");
+  }
+  const retrying = waitingRetry(before.runs, routed);
   if (retrying) {
     const clock = { timeZone: before.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
     const time = new Date(retrying.notBefore).toLocaleString("zh-CN", clock);
@@ -474,12 +537,12 @@ async function tryIt() {
   for (let i = 0; i < 300; i++) {
     await sleep(1000);
     const state = await owner.state();
-    const failed = newFailure(state.runs, attempts);
+    const failed = newFailure(state.runs, attempts, routed);
     if (failed) return fail(`Agent 没跑成：${failed.error}\n运行 agent-autoloop doctor 看看。`);
     if (asked === null) {
       // An agent asking the same thing again lands on the card already open, so this may be from before: it's the one.
       const card: Card | undefined = state.cards.find(
-        (open: Card) => open.kind === "ask" && open.title.startsWith("试跑"),
+        (open: Card) => routed.includes(open.rule) && open.kind === "ask" && open.title.startsWith("试跑"),
       );
       if (!card) continue;
       asked = card.id;
@@ -518,7 +581,7 @@ async function status(named: Flags) {
 async function runs(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length > 1 || named.before === true) return fail(RUNS_USAGE);
-  const before = named.before === undefined ? undefined : runOf(named.before, RUNS_USAGE);
+  const before = named.before === undefined ? undefined : positiveInteger(named.before, RUNS_USAGE);
   const owner = ownerClient();
   const { readRuns, runsText } = await import("./runs.ts");
   const found = await readRuns(owner, rest[0], before);
@@ -530,7 +593,7 @@ async function runs(args: string[]) {
 async function wakeups(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length > 1 || named.limit === true) return fail(TAKES.wakeups.usage);
-  const limit = named.limit === undefined ? 100 : runOf(named.limit, TAKES.wakeups.usage);
+  const limit = named.limit === undefined ? 100 : positiveInteger(named.limit, TAKES.wakeups.usage);
   const { wakeupReport, wakeupText } = await import("./wakeups.ts");
   const report = await wakeupReport(ownerClient(), rest[0], limit);
   console.log(named.json ? JSON.stringify(report, null, 2) : wakeupText(report));
@@ -538,11 +601,11 @@ async function wakeups(args: string[]) {
 
 async function answer(args: string[]) {
   const { named, rest } = flags(args);
-  const card = Number(rest[0]);
-  if (!Number.isInteger(card) || card < 1) return fail(TAKES.answer.usage);
+  const card = positiveInteger(rest[0], TAKES.answer.usage);
+  const choice = rest[1] === undefined ? undefined : positiveInteger(rest[1], TAKES.answer.usage) - 1;
   const words = text(named.text);
   const done = await ownerClient().answer(card, {
-    ...(rest[1] !== undefined && { choice: Number(rest[1]) - 1 }),
+    ...(choice !== undefined && { choice }),
     ...(words && { text: words }),
   });
   console.log(
@@ -556,8 +619,8 @@ async function answer(args: string[]) {
 
 async function resolve(args: string[]) {
   const [id, ...words] = args;
-  const card = Number(id);
-  if (!Number.isInteger(card) || card < 1 || !words.length) return fail(TAKES.resolve.usage);
+  const card = positiveInteger(id, TAKES.resolve.usage);
+  if (!words.length) return fail(TAKES.resolve.usage);
   const { changed } = await ownerClient().resolve(card, words.join(" "));
   console.log(changed ? "结案了。" : "这张卡片已经处理过了，这次没有改动。");
 }
@@ -835,8 +898,8 @@ async function ask(args: string[]) {
   console.log(answer.duplicate ? "同一件事还在等你回答，这次没再问。" : "问了。");
 }
 
-/** A run is named by its number; anything else would reach the hub as /v1/runs/NaN and come back as "没有这个地址". */
-function runOf(word: string | undefined, usage: string) {
+/** Only decimal digits as printed by the CLI. Number alone accepts exponents and can round an ID to another one. */
+function positiveInteger(word: string | undefined, usage: string) {
   const id = Number(word);
   if (word === undefined || !/^[1-9][0-9]*$/.test(word) || !Number.isSafeInteger(id)) return fail(usage);
   return id;
@@ -845,7 +908,7 @@ function runOf(word: string | undefined, usage: string) {
 async function why(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length !== 1) return fail(TAKES.why.usage);
-  const id = runOf(rest[0], TAKES.why.usage);
+  const id = positiveInteger(rest[0], TAKES.why.usage);
   const facts = await ownerClient().why(id);
   if (named.json !== undefined) return console.log(JSON.stringify(facts, null, 2));
   const { formatWhy } = await import("./why.ts");
@@ -861,9 +924,12 @@ async function checkConformance(args: string[]) {
 }
 
 async function stop(args: string[]) {
-  const id = runOf(args[0], "用法：agent-autoloop stop <第几轮>");
+  const id = positiveInteger(args[0], "用法：agent-autoloop stop <第几轮>");
   await ownerClient().cancel(id);
-  console.log("通知它停了。");
+  // One that's running may still finish and hand its work in: starting it over is for once it has stopped.
+  console.log(
+    "通知它停了。停下以后，它名下记下的事件不会再派发；要再做，等 agent-autoloop status 里这一轮显示「停了」，照那里的命令重新起一轮。",
+  );
 }
 
 /** A command run right after starting the service would find no hub yet: this machine's is waited for, if it has one. */
@@ -918,17 +984,31 @@ async function service(args: string[]) {
 /** A plugin is a folder of its own under this install, named after its repository. */
 function addPlugin(args: string[]) {
   const url = args[0] ?? fail(TAKES.add.usage);
+  // A local repository on Windows is a backslashed path, often ending in one; addresses never hold a backslash.
+  const separators = process.platform === "win32" ? /[/:\\]/ : /[/:]/;
   const name = url
-    .replace(/\/$/, "")
-    .split(/[/:]/)
+    .replace(process.platform === "win32" ? /[/\\]+$/ : /\/$/, "")
+    .split(separators)
     .at(-1)!
     .replace(/\.git$/, "")
     .toLowerCase();
   if (!/^[a-z][a-z0-9-]*$/.test(name))
     fail(`插件名字「${name}」不能用：只能用小写字母、数字和 -，规则里的 use 也写这个名字`);
-  mkdirSync(path.join(HOME, "plugins"), { recursive: true });
-  const clone = spawnSync("git", ["clone", "--", url, path.join(HOME, "plugins", name)], { stdio: "inherit" });
-  if (clone.status !== 0) fail("安装失败。");
+  const plugins = path.join(HOME, "plugins");
+  const installed = path.join(plugins, name);
+  // Keep this bounded and short: Git for Windows still encounters MAX_PATH while copying hooks.
+  const staging = path.join(HOME, `.p-${randomUUID().replaceAll("-", "").slice(0, 16)}`);
+  // The clone no longer lands on an installed plugin, so Git can't say that one is in the way: say it before cloning.
+  if (existsSync(installed)) fail(`插件「${name}」已经装在 ${installed}；要重装，先删掉这个文件夹。`);
+  mkdirSync(plugins, { recursive: true });
+  try {
+    const clone = spawnSync("git", ["clone", "--", url, staging], { stdio: "inherit" });
+    if (clone.status !== 0) throw new Error("clone failed");
+    renameSync(staging, installed);
+  } catch {
+    rmSync(staging, { recursive: true, force: true });
+    fail("安装失败。");
+  }
   console.log(`已安装 ${name}。`);
 }
 

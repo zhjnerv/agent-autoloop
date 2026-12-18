@@ -28,11 +28,15 @@ Windows PowerShell:
 iex ((irm https://raw.githubusercontent.com/KKKKhazix/agent-autoloop/main/install.ps1).TrimStart([char]0xFEFF))
 ```
 
+If you set `AGENT_AUTOLOOP_HOME` to a relative path, both the installer and the CLI resolve it from the current PowerShell directory.
+
 macOS / Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KKKKhazix/agent-autoloop/main/install.sh | sh
 ```
+
+On macOS and Linux, the installer resolves a relative `AGENT_AUTOLOOP_HOME` from the current directory and uses an absolute target for the link on PATH. Set the variable to the same absolute data directory when working elsewhere.
 
 The installer and `agent-autoloop update` both install the newest [release](https://github.com/KKKKhazix/agent-autoloop/releases), which has passed every check.
 
@@ -43,6 +47,8 @@ agent-autoloop try
 ```
 
 > CLI output and default notification strings are still Chinese until they are translated. Sample CLI output in this README is that same text written in English.
+
+`try` only shows trial questions from rules that took this `try.start` event. An unanswered question from an earlier trial of the same rule can still be answered. If no rule takes the event, the command asks you to check or resume the trial rule.
 
 Here is the output from Codex in a non-interactive terminal, written in English:
 
@@ -59,7 +65,7 @@ Answer: agent-autoloop answer 1 <number>
 After you answer, run agent-autoloop status to see it pick the work back up and finish.
 ```
 
-In an interactive terminal, just type the option number. In a non-interactive terminal, run `agent-autoloop answer 1 2` to pick green. Then `agent-autoloop status` shows that the agent resumed its conversation and finished, along with rounds, tokens, and cost for today and the past seven days ([how they are counted](skills/agent-autoloop/SKILL.md#看情况回答)).
+In an interactive terminal, just type the option number. In a non-interactive terminal, run `agent-autoloop answer 1 2` to pick green. For `answer` and `resolve`, enter the card number and any option number as shown, using positive decimal integers without leading zeros. Then `agent-autoloop status` shows that the agent resumed its conversation and finished, along with rounds, tokens, and cost for today and the past seven days ([how they are counted](skills/agent-autoloop/SKILL.md#看情况回答)).
 
 ## How a piece of work flows
 
@@ -89,6 +95,8 @@ No glue code needed. Open `~/.agent-autoloop/rules.json` and, under `rules`, dec
 }
 ```
 
+Schedules use the rules' time zone. For example, `0 9 29 2 */6` runs at 9 AM only when February 29 falls on a Saturday or Sunday. After the 2032 run, the next one is February 29, 2048, even with the 16-year gap.
+
 External events work the same way once the source is connected. To hand new GitHub issues to Codex, first register `github` under `sources` ([guide](skills/agent-autoloop/SKILL.md#接一个事件插件)):
 
 ```json
@@ -104,7 +112,7 @@ External events work the same way once the source is connected. To hand new GitH
 
 `agent-autoloop pause <rule>` and `resume <rule>` pause and resume one rule: while paused it skips its scheduled times and doesn't take or queue events, and a resume doesn't catch up on its own. A resume lists the events the pause skipped and prints `agent-autoloop replay <rule> --since <time>`, which hands them all to the rule at once, each only once. `agent-autoloop run <rule>` runs it once now. These are kept in the hub's log; `rules.json` is not changed. `agent-autoloop runs [rule]` lists finished rounds, `--before <round>` pages back, and `agent-autoloop why <round>` tells the full story of one. `agent-autoloop wakeups [rule]` groups the last 100 rounds by rule and by what woke them (a recheck the agent booked, your answer, other events), with each group's round count, reported usage and a few round numbers, so a rule that keeps rechecking stands out.
 
-Changes take effect within seconds of saving. Run `agent-autoloop check` to validate, `agent-autoloop check <file>` to validate a draft without touching the running hub, `agent-autoloop rules explain [file]` to see the rules in effect and their next runs (a draft file too), and `agent-autoloop emit <type> --dry-run` to preview who an event would go to (it doesn't contact the hub or write to the log). If you make a mistake, or the file is deleted or can't be read, the hub keeps running the previous valid rules and sends you a card about it.
+Save `rules.json` and `config.json` as UTF-8, with or without a byte order mark (BOM). Rule changes take effect within seconds of saving. Run `agent-autoloop check` to validate, `agent-autoloop check <file>` to validate a draft without touching the running hub, `agent-autoloop rules explain [file]` to see the rules in effect and their next runs (a draft file too), and `agent-autoloop emit <type> --dry-run` to preview who an event would go to (it doesn't contact the hub or write to the log). If you make a mistake, or the file is deleted or can't be read, the hub keeps running the previous valid rules and sends you a card about it.
 
 ### How agents talk back to the hub
 
@@ -125,7 +133,7 @@ Order checked. We have enough stock in the warehouse.
 ```
 ````
 
-Besides `ask`, receipts can send notifications (`notice`), resolve open cards (`resolve`), schedule follow-up checks (`later`), and emit new events (`events`). A notice asks for nothing, but you can add a line of your own when you settle one, and it stays on the card; one marked `fyi` is only there to tell you, and has no button. If the JSON is invalid, the hub has the agent rewrite just that final message in the same session, without repeating completed work. If rewriting also fails, it keeps the original conclusion and tells you the receipt was not applied (a plain command has no session, so it goes straight to this). Going on in an old session works the same way: a new session starts only when the old one can't be continued. If it was continued and then broke partway, the run counts as failed and is retried in that session a few minutes later, not redone in a new one. A new event on the same thread starts a new session by default; with `"resume": true` in the rule it goes on in the last round's session. When Claude Code hits its subscription usage limit, the hub stops handing it work until the reset time it reported, keeps queued and new events waiting, picks them up again at that time by itself, and tells you once when that will be.
+Besides `ask`, receipts can send notifications (`notice`), resolve open cards (`resolve`), schedule follow-up checks (`later`), and emit new events (`events`). A notice asks for nothing, but you can add a line of your own when you settle one, and it stays on the card; one marked `fyi` is only there to tell you, and has no button. If the JSON is invalid, the hub has the agent rewrite just that final message in the same session, without repeating completed work. If the rewrite fails or leaves out the receipt, it keeps the original conclusion and tells you the receipt was not applied (a plain command has no session, so it goes straight to this). Going on in an old session works the same way: a new session starts only when the old one can't be continued. If it was continued and then broke partway, the run counts as failed and is retried in that session a few minutes later, not redone in a new one. A new event on the same thread starts a new session by default; with `"resume": true` in the rule it goes on in the last round's session. When Claude Code or Codex hits its subscription usage limit, the hub stops handing it work until the reset time it reported, keeps queued and new events waiting, picks them up again at that time by itself, and tells you once when that will be; if it names a fallback (`fallback`), its work goes to that agent meanwhile.
 
 ## Ready-to-use recipes
 
@@ -176,7 +184,7 @@ Built-in plugins ship with the program and are enabled through configuration. Us
 
 OpenClaw's `agent exec` stops each run after 600 seconds by default, and that counts as a failure; for longer work add `--timeout <seconds>` to the command (`0` means no limit).
 
-Agents that speak ACP connect with `use: "acp"` and can go on in the same session: [Agentica](https://github.com/shibing624/agentica) 1.6.1 is `"command": ["agentica", "acp"]`, [Gemini CLI](https://geminicli.com/docs/cli/acp-mode/) is `"command": ["gemini", "--acp"]`, [OpenCode](https://opencode.ai/docs/acp) is `"command": ["opencode", "acp"]`, and Antigravity is `"command": ["agy", "acp"]`. Agentica has run multi-turn Q&A and cross-process session resumption (the same `sessionId` via `session/load`); it stores ACP sessions in `~/.agentica/acp/sessions`, overridable with `AGENTICA_ACP_SESSION_DIR`. For a single turn without resumption, `use: "command"` with `["agentica", "--query", "{prompt}", "--print"]` also ran successfully, but reports no usage and keeps no session. Gemini CLI 0.67.0 and OpenCode 1.1.2 answered the ACP handshake; multi-turn Q&A and session resumption have not been run yet. Antigravity (agy 1.5.5) has run both on Windows.
+Agents that speak ACP connect with `use: "acp"` and can go on in the same session: [Agentica](https://github.com/shibing624/agentica) 1.6.1 is `"command": ["agentica", "acp"]`, [Gemini CLI](https://geminicli.com/docs/cli/acp-mode/) is `"command": ["gemini", "--acp"]`, [OpenCode](https://opencode.ai/docs/acp) is `"command": ["opencode", "acp"]`, and Antigravity is `"command": ["agy", "acp"]`. When the agent offers a choice, the bridge selects `model` first, then uses the latest options for that model to set `effort`. Agentica has run multi-turn Q&A and cross-process session resumption (the same `sessionId` via `session/load`); it stores ACP sessions in `~/.agentica/acp/sessions`, overridable with `AGENTICA_ACP_SESSION_DIR`. For a single turn without resumption, `use: "command"` with `["agentica", "--query", "{prompt}", "--print"]` also ran successfully, but reports no usage and keeps no session. Gemini CLI 0.67.0 and OpenCode 1.1.2 answered the ACP handshake; multi-turn Q&A and session resumption have not been run yet. Antigravity (agy 1.5.5) has run both on Windows; agy 1.5.25 on macOS has run a turn on the model the rule names (`gemini-4-neon-xhigh`).
 
 **Delivery pipeline.** Once delivery rules are configured, the `deliver` label takes a GitHub PR through review, CI, merge, deployment, and live-version verification. Projects can choose reviewers per authoring agent or share a policy. Delivery reads trusted settings from main and reviews a read-only snapshot on the worker.
 

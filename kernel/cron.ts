@@ -5,8 +5,8 @@
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
-/** Far enough for a leap day; a schedule with nothing in it never comes. */
-const HORIZON = 8 * 366;
+/** Gregorian dates and weekdays repeat after 400 years (a whole number of weeks). */
+const CALENDAR_DAYS = 400 * 365 + 97;
 /** What each of the five fields may hold. */
 const LOWEST = [0, 0, 1, 1, 0];
 const HIGHEST = [59, 23, 31, 12, 7];
@@ -73,17 +73,22 @@ function moment(year: number, month: number, day: number, hour: number, minute: 
 export function nextRun(cron: Cron, after: number, zone: string): number | null {
   const start = wallClock(after, zone);
   const first = Date.UTC(start.year, start.month - 1, start.day);
-  for (let dayIndex = 0; dayIndex < HORIZON; dayIndex++) {
-    const date = new Date(first + dayIndex * DAY);
-    if (!cron.months.has(date.getUTCMonth() + 1)) continue;
+  // A leap day restricted by weekday can be decades away. Include the last day in case today's time has passed.
+  const last = first + CALENDAR_DAYS * DAY;
+  for (let day = first; day <= last; day += DAY) {
+    const date = new Date(day);
+    if (!cron.months.has(date.getUTCMonth() + 1)) {
+      day = date.setUTCMonth(date.getUTCMonth() + 1, 0); // Skip to month end so the loop resumes on the first.
+      continue;
+    }
     const onDay = cron.days.has(date.getUTCDate());
     const onWeekday = cron.weekdays.has(date.getUTCDay());
     if (!(cron.anyDay || cron.anyWeekday ? onDay && onWeekday : onDay || onWeekday)) continue;
     for (const hour of cron.hours) {
-      if (dayIndex === 0 && hour < start.hour) continue;
+      if (day === first && hour < start.hour) continue;
       for (const minute of cron.minutes) {
         // Earlier on the first day has already happened: a moment counts the first time the clock reads it.
-        if (dayIndex === 0 && hour === start.hour && minute < start.minute) continue;
+        if (day === first && hour === start.hour && minute < start.minute) continue;
         const at = moment(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), hour, minute, zone);
         if (at !== null && at > after) return at;
       }

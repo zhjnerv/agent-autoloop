@@ -5,12 +5,14 @@ import { basename, dirname } from "node:path";
 import { RULES_FILE } from "./home.ts";
 import { loadPlugin } from "./plugins.ts";
 import * as hub from "./runtime.ts";
-import { AuthError, NotFound } from "../kernel/errors.ts";
+import { AuthError, InputError, NotFound } from "../kernel/errors.ts";
 import { createHandler } from "../kernel/http.ts";
 
 /** Past this setTimeout fires at once. */
 const LONGEST_TIMER = 2147483647;
 const TICK_RETRY = 5_000;
+/** Quiet time after the last change to the rules file before it is read. */
+const RULES_SETTLE = 300;
 
 function logStream(after: number, signal: AbortSignal, key: string) {
   let position = after;
@@ -59,12 +61,22 @@ async function adaptWebhook(source: string, headers: Headers, body: string) {
   if (!adapter || !/^[a-z][a-z0-9-]*$/.test(adapter)) throw new NotFound("这个来源不收 Webhook");
   const translate = await loadPlugin(adapter, "source");
   const secret = process.env[`AGENT_AUTOLOOP_SECRET_${source.toUpperCase().replaceAll("-", "_")}`] ?? "";
+  let events: unknown;
   try {
-    const events = translate({ headers: Object.fromEntries(headers), body, secret });
-    return Array.isArray(events) ? events : [];
-  } catch {
+    events = translate({ headers: Object.fromEntries(headers), body, secret });
+  } catch (error) {
+    // Throwing is how an adapter refuses a request, whatever it says. Only a body it couldn't parse, which it can tell
+    // after checking the signature, is the sender's mistake rather than a refusal.
+    if (error instanceof SyntaxError) throw new InputError("Webhook 不是 JSON");
     throw new AuthError("验签没过");
   }
+  if (!Array.isArray(events)) {
+    // An async plugin is outside this contract. Observe its rejection so reporting that contract error cannot also become
+    // an unhandled rejection that takes down the hub.
+    if (events && typeof events === "object" && "then" in events) void Promise.resolve(events).catch(() => {});
+    throw new Error(`来源插件 ${adapter} 没有返回事件数组`);
+  }
+  return events;
 }
 
 export function makeHandler(commit = "dev") {
@@ -104,9 +116,14 @@ export function makeHandler(commit = "dev") {
     if (!justSeen || facts.some((fact) => fact.changes.some((change) => change.table === "cards"))) wake();
     arm();
   });
+  // git pull and most editors empty the file and then fill it, each a change the watcher sees; read at once, the empty
+  // file is told as rules written wrong and the card closed a moment later. A real mistake is still told, just later.
+  let settle: NodeJS.Timeout | undefined;
   // libuv 1.52 (Node 24.16+) on Windows asserts and exits on the first change in a folder named through an 8.3 short name.
   const watcher = watch(realpathSync.native(dirname(RULES_FILE)), (_event, file) => {
-    if (file === basename(RULES_FILE)) fire();
+    if (file !== basename(RULES_FILE)) return;
+    clearTimeout(settle);
+    settle = setTimeout(fire, RULES_SETTLE);
   });
   const handle = createHandler({
     commit,
@@ -144,6 +161,7 @@ export function makeHandler(commit = "dev") {
     close() {
       closed = true;
       clearTimeout(timer);
+      clearTimeout(settle);
       watcher.close();
       unlisten();
       wake();

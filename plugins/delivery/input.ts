@@ -1,10 +1,11 @@
 // What the delivery reads from the hub's context and hands back to it: which item an event means, and the receipt.
+import { itemSubject } from "../../worker/contract.ts";
 import type { Delivered } from "./delivery.ts";
 
 export function subjectNumber<E extends { subject: string }>(repo: string, context: { events: E[] }) {
   const subjects = [...new Set(context.events.map((event) => event.subject))];
-  const suffix = subjects[0]?.slice(repo.length + 1);
-  if (subjects.length !== 1 || !subjects[0].startsWith(`${repo}#`) || !/^[1-9]\d*$/.test(suffix)) {
+  const suffix = /#([1-9]\d*)$/.exec(subjects[0] ?? "")?.[1];
+  if (subjects.length !== 1 || !suffix || subjects[0] !== itemSubject(repo, suffix)) {
     throw new Error("事件没有指向规则指定仓库的同一个事项");
   }
   const number = Number(suffix);
@@ -33,12 +34,13 @@ export const receiptBlock = (receipt: object) =>
 
 export function deliveryReceipt(number: number, result: Delivered, attended: boolean) {
   if (!result.findings?.length) return result.summary;
-  const text = result.findings.map((finding) => `${finding.title}：${finding.text}`).join("\n");
+  const tag = (level: string) => (level === "high" ? "[高] " : level === "medium" ? "[中] " : "");
+  const text = result.findings.map((finding) => `${tag(finding.level)}${finding.title}：${finding.text}`).join("\n");
   // Left as written, a finding could hold a receipt block of its own, and the hub would act on it.
   if (attended) return `${result.summary}\n${text.replaceAll("```", "'''")}`;
   // An open card with the same key takes the new one in, so findings on a new commit need a key of their own.
   const key = `review-${number}-${result.head?.slice(0, 12)}`;
-  const notice = { key, title: "交付前需要修复问题", text: [...text].slice(0, 1500).join("") };
+  const notice = { key, title: "审查清单待核实处理", text: [...text].slice(0, 1500).join("") };
   return `${result.summary}\n${receiptBlock({ notice: [notice] })}`;
 }
 
@@ -47,9 +49,9 @@ export function pendingEvents(
   rows: { number: number; head: string; labelEvent: number; kind: string }[],
 ) {
   return rows.map(({ number, head, labelEvent, kind }) => ({
-    id: `${repo}#${number}:${labelEvent}:${head}`,
+    id: `${itemSubject(repo, number)}:${labelEvent}:${head}`,
     type: `${kind}.labeled`,
-    subject: `${repo}#${number}`,
+    subject: itemSubject(repo, number),
     link: `https://github.com/${repo}/${kind === "pull_request" ? "pull" : "issues"}/${number}`,
   }));
 }

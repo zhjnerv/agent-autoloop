@@ -13,10 +13,12 @@ import {
   eventsOf,
   jobOf,
   limitOf,
+  lineupOf,
   openInScope,
   pauseOf,
   routingOf,
   sourceOf,
+  takerOf,
   waitingOn,
   workerOf,
   workers,
@@ -111,12 +113,50 @@ function add(draft: Draft, table: Table, fields: Row) {
 }
 
 const ruleNamed = (draft: Draft, name: string) => ruleOf(draft.rules, name);
+const takerFor = (draft: Draft, rule: Rule, run: Row, rules = draft.rules) =>
+  takerOf(draft.view, rule, run, draft.now, rules);
+/** A round that goes on in a session another round left, with the agent that has it, if the rule may still use that one. */
+const carried = (draft: Draft, rule: Rule, row: Row) =>
+  row.session && lineupOf(draft.rules, rule.to).includes(row.agent) ? { agent: row.agent, session: row.session } : null;
+
+function wokenSession(draft: Draft, run: Row, agent: string): string | null {
+  const eventIds = eventsOf(draft.view, run.id).map((event) => event.id);
+  if (!eventIds.length) return null;
+  const thread = { rule: run.rule, lane: run.lane };
+  const byEvent = new Map<number, Row>();
+  for (const card of rows(draft.view, "cards", { ...thread, answer_event: eventIds }))
+    byEvent.set(card.answer_event, card);
+  for (const timer of rows(draft.view, "timers", { ...thread, event_id: eventIds })) byEvent.set(timer.event_id, timer);
+  for (const eventId of eventIds.reverse()) {
+    const woken = byEvent.get(eventId);
+    if (woken?.agent === agent && woken.session) return woken.session;
+  }
+  return null;
+}
+
 function assignQueued(draft: Draft, run: Row) {
   const config = draft.view.get("config", "rules")!;
-  const rule = ruleOf(config.value as Rules, run.rule);
+  const rules = config.value as Rules;
+  const rule = ruleOf(rules, run.rule);
   if (!rule) return;
-  const session = rule.to === run.agent ? {} : nulls("session", "resume");
-  put(draft, "runs", run.id, { agent: rule.to, grp: rule.group, rules_version: config.version, ...session });
+  const lineup = lineupOf(rules, rule.to);
+  const taker = takerFor(draft, rule, run, rules);
+  const agent = taker ?? (lineup.includes(run.agent) ? run.agent : rule.to);
+  const held = limitOf(draft.view, run.agent, draft.now);
+  const waitingForReset = Boolean(run.parked || (run.parked === undefined && held && run.not_before === held.until));
+  const free = taker !== null && !limitOf(draft.view, taker, draft.now);
+  const earliest =
+    !free && waitingForReset && lineup.length
+      ? Math.min(...lineup.map((id) => Date.parse(limitOf(draft.view, id, draft.now)!.until)))
+      : Infinity;
+  const release =
+    free && waitingForReset
+      ? { not_before: draft.at, ...(run.parked && { parked: null }) }
+      : earliest < Date.parse(run.not_before)
+        ? { not_before: iso(earliest) }
+        : {};
+  const moved = agent === run.agent ? {} : { session: null, resume: wokenSession(draft, run, agent) };
+  put(draft, "runs", run.id, { agent, grp: rule.group, rules_version: config.version, ...moved, ...release });
 }
 const threadOf = (run: Row) => ({ rule: run.rule, lane: run.lane, grp: run.grp });
 
@@ -130,7 +170,7 @@ function settleSession(draft: Draft, run: Row) {
   let session = carried;
   if (!session && rule?.resume) {
     const [last] = rows(draft.view, "runs", { ...thread, state: ["done", "nothing", "cancelled"] }, 1, true);
-    if (last?.state !== "cancelled" && last?.agent === rule.to) session = last.session;
+    if (last?.state !== "cancelled" && last?.agent === run.agent) session = last.session;
   }
   if (!session) return;
   const going = rows(draft.view, "runs", { ...thread, state: ["claimed", "unknown"] });
@@ -173,8 +213,9 @@ function justSeen({ now }: Draft, row?: Row) {
   return age >= 0 && age < SEEN_EVERY;
 }
 
-function createCard(draft: Draft, spec: Row) {
-  const [existing] = rows(draft.view, "cards", { key: spec.key, ...(!spec.once && { state: "open" }) }, 1, true);
+function createCard(draft: Draft, spec: Row, thread?: { rule: string; lane: string }) {
+  const match = { key: spec.key, ...thread, ...(!spec.once && { state: "open" }) };
+  const [existing] = rows(draft.view, "cards", match, 1, true);
   if (existing) return { card: existing.id, duplicate: true };
   const { once, run, options, fyi, quiet, ...fields } = spec;
   const stored = {
@@ -192,14 +233,21 @@ const notify = (draft: Draft, key: string, title: string, text: string, extra: R
   createCard(draft, { key, kind: "notice", title, text, ...extra });
 
 /** A queued run of this rule and thread takes the event, so what comes in while it waits is handled together. */
-function enqueue(draft: Draft, rule: Rule, event: number, lane: string, resume?: string | null) {
+function enqueue(
+  draft: Draft,
+  rule: Rule,
+  event: number,
+  lane: string,
+  going?: { agent: string; session: string } | null,
+) {
   const rulesVersion = draft.view.get("config", "rules")!.version;
   const stamps = { not_before: draft.at, created_at: draft.at, rules_version: rulesVersion };
   const run =
     rows(draft.view, "runs", { rule: rule.name, lane, state: "queued" })[0] ??
     add(draft, "runs", { rule: rule.name, agent: rule.to, grp: rule.group, lane, state: "queued", ...stamps });
   put(draft, "run_events", `${run.id}:${event}`, { run_id: run.id, event_id: event });
-  if (resume) put(draft, "runs", run.id, { resume });
+  // A round waiting to try again in a session of its own goes on in that one, with its agent.
+  if (going && !run.session) put(draft, "runs", run.id, { resume: going.session, agent: going.agent });
   return run.id as number;
 }
 
@@ -211,6 +259,7 @@ function recordEvent(
   routed: string[],
   paused: string[] = [],
   sent = false,
+  originRun: number | null = null,
 ): number {
   let key = event.id;
   for (let suffix = 1; rows(draft.view, "events", { source, key }).length; suffix++) {
@@ -226,6 +275,7 @@ function recordEvent(
     link: event.link ?? "",
     hops: event.hops ?? 0,
     routed: JSON.stringify(routed),
+    ...(event.hops > MAX_HOPS ? { blocked: "hops", blocked_limit: MAX_HOPS, origin_run: originRun } : {}),
     // Only where a pause held it back, so the owner's list of what was skipped reads an index of those alone.
     ...(paused.length && { paused: JSON.stringify(paused) }),
     // Through the source's own door: only these are its to read back (`eventOutcome`), not what the hub made in its name.
@@ -234,7 +284,7 @@ function recordEvent(
   }).id;
 }
 
-function ingest(draft: Draft, source: string, given: unknown, sent = false) {
+function ingest(draft: Draft, source: string, given: unknown, sent = false, originRun: number | null = null) {
   const event = parseEvent(given);
   const existing = rows(draft.view, "events", { source, key: event.id })[0];
   if (existing) {
@@ -255,9 +305,12 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false) {
     matched.map((rule) => rule.name),
     paused,
     sent,
+    originRun,
   );
   if (tooDeep) {
-    const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
+    const what = `${event.type}${event.subject ? ` ${event.subject}` : ""}`;
+    const from = originRun === null ? "" : `第 ${originRun} 轮发出的 `;
+    const words = `${from}${what} 是第 ${event.hops} 层，已记录，没有派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
   }
   for (const rule of taking) enqueue(draft, rule, id, rule.parallel ? event.subject : "");
@@ -280,7 +333,9 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
   const key = `thread:${run.rule}:${run.lane}:${name}`;
   // Closed as it's made, nothing open stops it coming again: a run trying again says it once.
   if (fyi && rows(draft.view, "cards", { key, run_id: run.id }, 1).length) return;
-  createCard(draft, { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, ...threadOf(run), ...origin });
+  // Keep the stored key for existing cards. Colons can occur in any part, so compare the thread separately too.
+  const spec = { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, ...threadOf(run), ...origin };
+  createCard(draft, spec, { rule: run.rule, lane: run.lane });
 }
 
 /** Notices what has gone quiet: a worker that stopped coming, a run its worker stopped mentioning. */
@@ -323,16 +378,17 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     if (run.state !== "queued") return false;
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
-    if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
-    // An agent out of quota fails each round within seconds: only one the owner asked for goes, to try it.
-    if (!run.manual && limitOf(draft.view, rule.to, draft.now)) return false;
-    const agentLimit = draft.rules.agents[rule.to].maxActive;
+    if (!rule || pauseOf(draft.view, rule, draft.now)) return false;
+    // An agent out of quota fails each round within seconds: its work goes to a fallback, or waits.
+    const agent = takerFor(draft, rule, run);
+    if (!agent || !agents.includes(agent)) return false;
+    const agentLimit = draft.rules.agents[agent].maxActive;
     return (
       Date.parse(run.not_before) <= draft.now &&
       !claimed.some((other) => other.grp === run.grp && other.lane === run.lane) &&
       claimed.filter((other) => other.grp === run.grp).length < groupLimit(run.grp) &&
       (rule.maxActive === undefined || claimed.filter((other) => other.rule === run.rule).length < rule.maxActive) &&
-      (agentLimit === undefined || claimed.filter((other) => other.agent === rule.to).length < agentLimit)
+      (agentLimit === undefined || claimed.filter((other) => other.agent === agent).length < agentLimit)
     );
   };
   // The same claim again means the answer got lost: it gets back the run it already has.
@@ -345,7 +401,15 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
-  const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
+  const claiming = {
+    state: "claimed",
+    claim,
+    issued: draft.seq,
+    seen_at: draft.at,
+    rules_version,
+    ...(run.parked && { parked: null }),
+    ...since,
+  };
   put(draft, "runs", run.id, { ...claiming, ...nulls("last_issued", "last_result", "last_answer") });
   return jobOf(draft.view, draft.view.get("runs", run.id)!, draft.env);
 }
@@ -396,13 +460,22 @@ function briefError(error: string, run: number) {
 /** A run that didn't get through waits to try again, and takes along whatever came in for the same thing meanwhile. */
 function retryLater(draft: Draft, run: Row, result: Result) {
   const { id } = run;
-  const attempts = run.attempts + 1;
   const error = (result.error ?? "").trim().replace(/[。.]+$/, "") || "没说原因";
   const told = result.limitedUntil === undefined ? 0 : Date.parse(result.limitedUntil);
   // A usage limit resets within a week. A time further off is misread, and would hold the agent that long.
   const limitedUntil = told > draft.now && told <= draft.now + LIMIT_LONGEST ? told : 0;
   if (limitedUntil) limit(draft, run, limitedUntil, error);
-  const notBefore = Math.max(draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE), limitedUntil);
+  const rule = ruleNamed(draft, run.rule);
+  // A limit says nothing about the work: a fallback that's free takes it at once. It still counts: the next go's number is
+  // the count, and a worker given a number it has run before reads that go's exit and output as the new one's.
+  const handedOn = !!limitedUntil && !!rule && (takerFor(draft, rule, run) ?? run.agent) !== run.agent;
+  const attempts = run.attempts + 1;
+  // With every agent in line held, the first one back takes it.
+  const holds = rule ? lineupOf(draft.rules, rule.to).map((agent) => limitOf(draft.view, agent, draft.now)) : [];
+  const back = limitedUntil && holds.every(Boolean) ? Math.min(...holds.map((hold) => Date.parse(hold!.until))) : 0;
+  const notBefore = handedOn
+    ? draft.now
+    : Math.max(draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE), back || limitedUntil);
   const unclaimed = nulls("claim", "claimed_at", "seen_at", "cancel_at");
   const rejected: Rejected[] = [];
   for (const what of ["ask", "resolve", "later", "events"] as const) {
@@ -410,7 +483,7 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   const failure = { attempts, error, ...unclaimed };
-  if (!ruleNamed(draft, run.rule)) {
+  if (!rule) {
     put(draft, "runs", id, failure);
     stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     return rejected;
@@ -423,20 +496,26 @@ function retryLater(draft: Draft, run: Row, result: Result) {
     stopRun(draft, run, "stopped", summary, words);
     return rejected;
   }
-  put(draft, "runs", id, { state: "queued", not_before: iso(notBefore), ...failure });
+  const parked = limitedUntil && !handedOn ? { parked: 1 } : run.parked ? { parked: null } : {};
+  put(draft, "runs", id, { state: "queued", not_before: iso(notBefore), ...parked, ...failure });
   const waiting = rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" });
+  // As kept by finish: the session can come in only with the result, after the row given here was read.
+  const own = draft.view.get("runs", id)!.session;
   for (const other of waiting.filter((other) => other.id !== id)) {
     for (const link of rows(draft.view, "run_events", { run_id: other.id })) {
       put(draft, "run_events", `${id}:${link.event_id}`, { run_id: id, event_id: link.event_id });
       set(draft, "run_events", `${other.id}:${link.event_id}`, null);
     }
     set(draft, "runs", other.id, null);
-    if (other.resume) put(draft, "runs", id, { resume: other.resume });
+    // A session goes with the agent that has it, and this round's own comes first.
+    if (other.resume && !own) put(draft, "runs", id, { resume: other.resume, agent: other.agent });
   }
+  // Told on the third go only, so a go handed to a fallback is told like any other: skipped, it would never be told.
   if (!result.notice?.some((notice) => !notice.fyi) && attempts === 3) {
     const clock = { timeZone: draft.rules.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
     const time = new Intl.DateTimeFormat("zh-CN", clock).format(notBefore);
-    const words = `连续 3 次自动处理没跑完（卡在：${briefError(error, id)}），${time} 会自动再试。`;
+    const next = handedOn ? "已交给替补马上接着做" : `${time} 会自动再试`;
+    const words = `连续 3 次自动处理没跑完（卡在：${briefError(error, id)}），${next}。`;
     notify(draft, `run:${id}:failing`, run.rule, words, threadOf(run));
   }
   assignQueued(draft, draft.view.get("runs", id)!);
@@ -462,9 +541,11 @@ function limit(draft: Draft, run: Row, until: number, error: string) {
     minute: "2-digit",
     hourCycle: "h23",
   }).format(until);
-  const words =
-    `有 Agent 用量到上限了，${time} 前不再派活给仍受限的 Agent。排着的和这期间新来的活都留着，到时自动接着做。` +
-    `运行 agent-autoloop status 可以查看当前受限项；想提前试，手动运行一条用到受限 Agent 的规则（agent-autoloop run），跑通就接着给它派活。`;
+  const words = draft.rules.agents[run.agent]?.fallback
+    ? `有 Agent 用量到上限了，${time} 前不再派活给仍受限的 Agent，它的活先交给替补（rules.json 里它的 fallback），` +
+      `替补也受限时排着等，到时自动换回。运行 agent-autoloop status 可以查看当前受限项。`
+    : `有 Agent 用量到上限了，${time} 前不再派活给仍受限的 Agent。排着的和这期间新来的活都留着，到时自动接着做。` +
+      `运行 agent-autoloop status 可以查看当前受限项；想提前试，手动运行一条用到受限 Agent 的规则（agent-autoloop run），跑通就接着给它派活。`;
   // Agents on one account are told the same moment: keyed by it, the owner hears of it once.
   notify(draft, `limit:${iso(until)}`, "Agent 用量到上限", words);
 }
@@ -523,7 +604,7 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const emitted: number[] = [];
   for (const event of result.events ?? []) {
     if (rule?.emits && typeMatches(rule.emits.types, event.type)) {
-      const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 });
+      const sent = ingest(draft, rule.emits.source, { ...event, hops: hopsOf(draft, run) + 1 }, false, run.id);
       // A number already taken is an earlier event's, perhaps another source's: what it says isn't what this receipt sent.
       // Sending the same thing again under its fixed number is how sources stay idempotent, so only a clash is told.
       if (!sent.duplicate) emitted.push(sent.event);
@@ -572,11 +653,17 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     // Only the owner's round is handed out while an agent is held: getting through says it works again.
     const held = limitOf(draft.view, run.agent, draft.now);
     if (held && run.claimed_at >= held.since) {
-      // The rounds that hit the limit were put off to the reset: they go now with the rest.
-      for (const waiting of rows(draft.view, "runs", { state: "queued", agent: run.agent })) {
-        if (waiting.not_before === held.until) put(draft, "runs", waiting.id, { not_before: draft.at });
-      }
       lift(draft, run.agent, "提前恢复了");
+      for (const waiting of rows(draft.view, "runs", { state: "queued" })) {
+        const waitingRule = ruleNamed(draft, waiting.rule);
+        if (!waitingRule || !lineupOf(draft.rules, waitingRule.to).includes(run.agent)) continue;
+        const legacyParked =
+          waiting.parked === undefined && waiting.agent === run.agent && waiting.not_before === held.until;
+        if (legacyParked) put(draft, "runs", waiting.id, { not_before: draft.at });
+        if (waiting.parked || legacyParked || takerFor(draft, waitingRule, waiting) !== waiting.agent) {
+          assignQueued(draft, draft.view.get("runs", waiting.id)!);
+        }
+      }
     }
   }
   put(draft, "runs", id, { last_answer: JSON.stringify(rejected) });
@@ -616,7 +703,7 @@ function answer(draft: Draft, id: number, given: Row) {
   const eventId = recordEvent(draft, card.source ?? SCHEDULE, event, rule ? [rule.name] : []);
   const decision = { choice: given.choice ?? null, answer: text, by: given.by ?? null, decided_at: draft.at };
   put(draft, "cards", id, { state: "decided", ...decision, answer_event: eventId, version: card.version + 1 });
-  if (rule) enqueue(draft, rule, eventId, card.lane, card.agent === rule.to ? card.session : null);
+  if (rule) enqueue(draft, rule, eventId, card.lane, carried(draft, rule, card));
   return { changed: true, state: "decided" };
 }
 
@@ -692,7 +779,7 @@ function tick(draft: Draft) {
     if (timer.events) put(draft, "events", eventId, { events: timer.events });
     if (rule) {
       put(draft, "timers", timer.id, { event_id: eventId });
-      enqueue(draft, rule, eventId, timer.lane, timer.agent === rule.to ? timer.session : null);
+      enqueue(draft, rule, eventId, timer.lane, carried(draft, rule, timer));
     } else {
       const [, words] = ruleGone(timer.rule, `到期的复查「${opening(timer.about)}」`);
       notify(draft, `timer:${timer.id}:rule-gone`, timer.rule, words, { rule: timer.rule, lane: timer.lane });
@@ -799,7 +886,8 @@ const CONTROL = {
     const eventId = recordEvent(draft, source, event, [name]);
     const run = enqueue(draft, rule, eventId, rule.parallel ? subject : "");
     // Waiting out a retry's backoff wouldn't be now: the owner asking is the go-ahead.
-    put(draft, "runs", run, { manual: 1, not_before: draft.at });
+    const current = draft.view.get("runs", run)!;
+    put(draft, "runs", run, { manual: 1, not_before: draft.at, ...(current.parked && { parked: null }) });
     return { event: eventId, run };
   },
 };
@@ -812,6 +900,12 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     // tick count again from then, as for a changed cron; this input's own clock isn't the tick's.
     if (draft.rules && rules.timezone !== draft.rules.timezone) {
       for (const schedule of rows(draft.view, "schedules")) put(draft, "schedules", schedule.rule, { cron: null });
+    }
+    // Taken out or made to take events, it starts again from when it's back, as a new one does: the moment that went by
+    // while it was away isn't owed as if the hub had slept through it (#544).
+    for (const schedule of rows(draft.view, "schedules", { cron: { not: null } })) {
+      const rule = rules.rules.find((rule: Rule) => rule.name === schedule.rule);
+      if (!rule || eventRule(rule)) put(draft, "schedules", schedule.rule, { cron: null });
     }
     for (const run of rows(draft.view, "runs", { state: "queued" })) {
       if (ruleOf(rules, run.rule)) assignQueued(draft, run);
@@ -876,7 +970,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   started(draft, id, token, given) {
     const { session, link } = given ?? {};
     for (const [field, value] of Object.entries({ session, link })) {
-      if (value !== undefined && (typeof value !== "string" || value.length > 500)) {
+      if (value !== undefined && (typeof value !== "string" || [...value].length > 500)) {
         throw new InputError(`${field} 要是 500 字以内的文字`);
       }
     }

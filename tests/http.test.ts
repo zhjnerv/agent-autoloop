@@ -6,10 +6,12 @@
 // a cookie or a sign-in opens anything; someone other than the owner reads everything, answers, resolves or stops; looking
 // at a card's link answers it; a card's words run as markup or the page loads a script; Enter in the text box picks the
 // first option; a card link answers more than its card; a notice's note is made mandatory; a webhook with a bad signature is
-// taken, or one without an adapter; a webhook's secret leaks into anything it returns; the owner's key opens the worker's
-// door; a page other than a card's exists; a card's link still answers or shows the card after its week, or sends you to a
-// command that doesn't work; a link opens when no channel takes links; a channel isn't told which matter a card is about,
-// so a task sent in one chat can't be answered in that chat.
+// taken, or one without an adapter; a signed body that isn't JSON is reported as a bad signature, or an adapter's refusal
+// that doesn't say "signature" is taken for a hub failure; a webhook's secret leaks into anything it returns; the owner's
+// key opens the worker's door; a page other than a card's exists; a card's link still answers or shows the card after its
+// week, or sends you to a command that doesn't work; a link opens when no channel takes links; a channel isn't told which
+// matter a card is about, so a task sent in one chat can't be answered in that chat; an empty or malformed choice selects an
+// option.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -28,7 +30,12 @@ export default function ({ headers, body, secret }) {
   const sign = "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
   const given = String(headers["x-sign"] ?? "");
   if (given.length !== sign.length || !timingSafeEqual(Buffer.from(given), Buffer.from(sign))) throw new Error("bad signature");
-  return JSON.parse(body).items;
+  const parsed = JSON.parse(body);
+  if (parsed.result === "refused") throw new Error("不收这种事件");
+  if (parsed.result === "object") return {};
+  if (parsed.result === "promise") return Promise.resolve([]);
+  if (parsed.result === "rejected") return Promise.reject(new Error("async source failed"));
+  return parsed.items;
 }`,
 );
 process.env.AGENT_AUTOLOOP_SECRET_HOOKS = "hook-secret";
@@ -344,6 +351,13 @@ test("a card's link is a plain page: it shows that card as words, runs nothing, 
   assert.equal((await form(path, "choice=9")).status, 400);
   assert.equal((await form(path, "text=")).status, 400);
   assert.match((await form(path, "choice=9")).text, /没有这个选项/, "a person is told in words, not JSON");
+  for (const fields of ["choice=", "choice=%20", "choice=+0", "choice=1e0", "choice=%2B0", "choice=00", "choice=abc"]) {
+    const response = await form(path, fields);
+    const { state, choice } = stored(id);
+    assert.equal(response.status, 400, `${fields} left the card ${state} with choice=${choice}`);
+    assert.match(response.text, /没有这个选项/);
+    assert.deepEqual([state, choice], ["open", null]);
+  }
   const yes = await form(path, "choice=1");
   assert.deepEqual([yes.status, yes.headers.get("location")], [303, path]);
   assert.deepEqual([stored(id).choice, stored(id).by], [1, "链接"]);
@@ -355,12 +369,14 @@ test("a card's link is a plain page: it shows that card as words, runs nothing, 
 });
 
 test("a card link focuses its first option when the agent recommends none", async () => {
-  const { path } = await linkFor(66, {
+  const { id, path } = await linkFor(66, {
     ask: [{ title: "没有推荐项", text: "选一个", options: ["甲", "乙"] }],
   });
   const page = await call(path);
   assert.match(page.text, /<button name="choice" value="0" autofocus>/);
   assert.equal(page.text.split("autofocus").length - 1, 1);
+  assert.equal((await form(path, "choice=0")).status, 303);
+  assert.equal(stored(id).choice, 0);
 });
 
 test("a card's link lasts a week: after that it neither answers nor shows the card", async () => {
@@ -445,8 +461,37 @@ test("someone else's webhook goes through its source's adapter: signed, or not t
   const refused = await call("/v1/in/hooks", { raw: items, headers: { "x-sign": "sha256=00" } });
   assert.equal(refused.status, 401);
   assert.ok(!refused.text.includes("hook-secret"));
+  const malformed = "{not json";
+  const unreadable = await call("/v1/in/hooks", { raw: malformed, headers: { "x-sign": sign(malformed) } });
+  assert.equal(unreadable.status, 400, "signed, but not JSON");
+  const unwanted = JSON.stringify({ result: "refused" });
+  assert.equal((await call("/v1/in/hooks", { raw: unwanted, headers: { "x-sign": sign(unwanted) } })).status, 401);
   assert.equal((await call("/v1/in/app", { raw: items })).status, 404, "a source without an adapter takes no webhooks");
   assert.equal((await call("/v1/in/nowhere", { raw: items })).status, 404);
+});
+
+test("a source plugin must return an event array instead of silently losing a webhook", async () => {
+  const sign = (body: string) => "sha256=" + createHmac("sha256", "hook-secret").update(body).digest("hex");
+  const errors: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args) => errors.push(args);
+  try {
+    for (const result of ["object", "promise", "rejected"]) {
+      const body = JSON.stringify({ result });
+      const refused = await call("/v1/in/hooks", { raw: body, headers: { "x-sign": sign(body) } });
+      assert.equal(refused.status, 500, result);
+      assert.deepEqual(refused.json, { error: "中台出错了" });
+    }
+  } finally {
+    console.error = original;
+  }
+  assert.equal(errors.length, 3);
+  assert.ok(errors.every(([error]) => String(error).includes("没有返回事件数组")));
+
+  const empty = JSON.stringify({ items: [] });
+  const accepted = await call("/v1/in/hooks", { raw: empty, headers: { "x-sign": sign(empty) } });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.json, { events: [] });
 });
 
 test("there's no other page: what's going on is read through the doors", async () => {

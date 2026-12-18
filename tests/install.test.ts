@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { after, test } from "node:test";
 
 const repo = join(import.meta.dirname, "..");
@@ -112,6 +112,27 @@ test("a computer that only takes work joins through the installer, with nothing 
   assert.notEqual(again.status, 0);
   assert.match(again.stderr, /已经配置过了/);
   assert.equal(JSON.parse(readFileSync(join(it.hub, "config.json"), "utf8")).worker.key, "k");
+});
+
+// A relative link target would start in the bin folder, not where the installer found the program.
+test("a relative install home gives the PATH link the same target as an absolute home", () => {
+  const source = readFileSync(script, "utf8");
+  // Evaluate just the path assignments and print the arguments to ln without creating the link.
+  const paths = source.match(/^ROOT=[^\n]*\n[\s\S]*?^PROGRAM=[^\n]*/m)![0];
+  const args = source.match(/^\s*ln -sf (.+)$/m)![1];
+  for (const root of ["./my tools", "/work/my tools"]) {
+    const probe = [paths, 'set -- "/home/u/.local/bin"', `printf '%s\\n' "$(pwd -P)" ${args}`].join("\n");
+    const result = spawnSync("sh", ["-c", probe], {
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: root },
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const [cwd, target, link] = result.stdout.trim().split(/\r?\n/);
+    const program = posix.resolve(cwd, root, "app/bin/agent-autoloop.ts");
+    assert.equal(posix.resolve(posix.dirname(link), target), program);
+    assert.ok(posix.isAbsolute(target), "the path printed for use from another folder is absolute");
+  }
 });
 
 test("the command goes in ~/.local/bin when that's on PATH, even behind another place it could go", () => {

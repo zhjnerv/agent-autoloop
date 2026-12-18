@@ -296,6 +296,13 @@
         }
       },
       "required": ["outcome"],
+      "dependentSchemas": {
+        "limitedUntil": {
+          "properties": {
+            "outcome": { "const": "failed" }
+          }
+        }
+      },
       "additionalProperties": false
     },
     "started": {

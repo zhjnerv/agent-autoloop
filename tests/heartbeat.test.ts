@@ -4,7 +4,8 @@
 // 50 seconds, writes every time; holding stamps back makes a worker that is there look gone, so a run it keeps reporting goes
 // in doubt, it's told as offline, or one missed poll shows it as not online; or makes a worker that is gone look there, so a
 // run in the hand of a worker gone quiet goes in doubt instead of waiting for it; a run no longer reported is never judged,
-// or judged more than a stamp's lag early; the offline card stays open on the way back, or the run in hand isn't renewed by
+// or judged more than a stamp's lag early; a lease deadline set for a worker too far behind to reach it, or set to a moment
+// already past; the offline card stays open on the way back, or the run in hand isn't renewed by
 // the same ask that brings the worker back; a held-back ask also holds back a claim or a cancel; someone else's run, or a
 // run past holding, makes every ask a write or gets stamped; a clock set back leaves a stamp in the future that nothing
 // corrects; holding back depends on anything but the time given, or the log no longer replays to the view.
@@ -186,6 +187,26 @@ test("a worker gone with a run in hand keeps the run, is told of once about ten 
     assert.equal(hub.state(run), "claimed");
     assert.equal(rows(hub.view, "cards").length, 1);
   }
+});
+
+test("a run's lease deadline is set only while its worker is near enough to reach it, and never to a moment already past", () => {
+  const hub = new Hub();
+  const run = inHand(hub, 1);
+  hub.act("heartbeat", "w1", [run]);
+  const lease = () => rows(hub.view, "due").find((due) => due.kind === "lease");
+  assert.equal(lease(), undefined, "the lease moment is past the worker's freshness");
+  hub.runTo(at(3));
+  hub.act("heartbeat", "w1", []);
+  // The worker's stamp is still under three minutes past the run's, so the lease moment falls past the worker's
+  // freshness: a deadline the sweep would never reach is not set.
+  assert.equal(lease(), undefined, "the worker's stamp is too far behind the lease moment");
+  hub.runTo(at(4));
+  hub.act("heartbeat", "w1", []);
+  assert.equal(lease()!.at, at(5) + 1, "the sweep acts strictly after the lease");
+  hub.now = at(6);
+  hub.act("heartbeat", "w1", []);
+  // The lease moment is already gone by — a hub that slept past it owes the deadline now, not a moment in the past.
+  assert.equal(lease()!.at, hub.now);
 });
 
 test("a worker away a few minutes and back with the run in hand was never in doubt", () => {

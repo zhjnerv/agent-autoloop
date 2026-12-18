@@ -14,10 +14,26 @@ export function pauseOf(view: View, rule: Rule, now: number): Row | null {
   return row && (row.until === null || Date.parse(row.until) > now) ? row : null;
 }
 
+/** The agents that may take a rule's work, in order: the one it names, then each one's fallback, each agent once. */
+export function lineupOf(rules: Rules, first: string): string[] {
+  const line: string[] = [];
+  for (let agent: string | undefined = first; agent && Object.hasOwn(rules.agents, agent) && !line.includes(agent);) {
+    line.push(agent);
+    agent = rules.agents[agent].fallback;
+  }
+  return line;
+}
+
 /** The usage limit an agent has hit and that hasn't reset yet: until then none of its rounds is handed out. */
 export function limitOf(view: View, agent: string, now: number): Row | null {
   const row = view.get("limits", agent);
   return row && Date.parse(row.until) > now ? row : null;
+}
+
+export function takerOf(view: View, rule: Rule, run: Row, now: number, rules = configuration(view)): string | null {
+  const free = lineupOf(rules, rule.to).filter((agent) => !limitOf(view, agent, now));
+  if ((run.session ?? run.resume) && free.includes(run.agent)) return run.agent;
+  return free[0] ?? (run.manual ? rule.to : null);
 }
 
 export const workerOf = (view: View, run: Row) => configuration(view, run.rules_version).agents[run.agent]?.worker;
@@ -33,8 +49,16 @@ export const workers = (view: View) =>
 
 /** What a worker's agents have on: runs in hand and runs ready to be claimed. */
 export function waitingOn(view: View, worker: string, now: number) {
+  const rules = configuration(view);
+  const readyFor = (run: Row) => {
+    if (Date.parse(run.not_before) > now) return null;
+    const rule = rules && ruleOf(rules, run.rule);
+    if (!rule || pauseOf(view, rule, now)) return null;
+    const agent = takerOf(view, rule, run, now, rules);
+    return agent ? rules.agents[agent]?.worker : null;
+  };
   return rows(view, "runs", { state: ["queued", "claimed"] }).filter(
-    (run) => workerOf(view, run) === worker && (run.state === "claimed" || Date.parse(run.not_before) <= now),
+    (run) => (run.state === "claimed" ? workerOf(view, run) : readyFor(run)) === worker,
   );
 }
 
@@ -148,7 +172,7 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
 export function jobOf(view: View, run: Row, env: Environment): Job {
   const rules = configuration(view, run.rules_version);
   const { name, cwd, skill, prompt, title, emits, tags } = ruleOf(rules, run.rule)!;
-  const { maxActive: _maxActive, ...agent } = rules.agents[run.agent];
+  const { maxActive: _maxActive, fallback: _fallback, ...agent } = rules.agents[run.agent];
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
   const thread = { rule: run.rule, lane: run.lane };
@@ -223,7 +247,11 @@ export function cancels(view: View, worker: string): number[] {
 }
 
 export function unrouted(view: View, limit = 20) {
-  return rows(view, "events", { routed: "[]" }, limit, true);
+  return rows(view, "events", { routed: "[]", blocked: null }, limit, true);
+}
+
+export function blocked(view: View, limit = 20) {
+  return rows(view, "events", { blocked: "hops" }, limit, true);
 }
 
 export const safeFact = (fact: Fact) => ({ ...fact, changes: fact.changes.filter(({ table }) => table !== "keys") });

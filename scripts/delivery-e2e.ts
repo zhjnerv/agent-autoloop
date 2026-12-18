@@ -250,7 +250,7 @@ jobs:
   }
   assert.ok(completed, "完整交付未在 20 分钟内完成");
 } finally {
-  for (const entry of worker?.entries() ?? [])
+  for (const entry of (await worker?.entries()) ?? [])
     if (entry.pid) {
       try {
         process.kill(-entry.pid, "SIGKILL");

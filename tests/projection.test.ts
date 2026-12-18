@@ -3,10 +3,12 @@
 // opening a second process briefly drops views used by the running service;
 // history size forces a point lookup to scan or populate a whole JavaScript table;
 // a draft reads rows in another order than they'll read once committed, or still sees what it replaced or deleted in a
-// table whose rows are keyed by their fields.
+// table whose rows are keyed by their fields; status loses today's completions when a rule or agent is missing, or counts
+// runs using their creation date.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { stateOf, viewStatements } from "../host/state.ts";
 import {
   empty,
   evolve,
@@ -18,9 +20,70 @@ import {
   type Table,
   type View,
 } from "../kernel/evolve.ts";
+import type { Rules } from "../kernel/rules.ts";
 import { commit, openView } from "../kernel/store.ts";
 
 const fact = (seq: number, changes: Fact["changes"]): Fact => ({ version: 1, seq, at: seq, type: "fixture", changes });
+
+test("status counts today's completions at local midnight, including runs with missing rule or agent", () => {
+  using db = new DatabaseSync(":memory:");
+  const view = empty(db);
+  db.exec(viewStatements.join(";"));
+  const midnight = "2026-11-02T15:00:00.000Z";
+  const earlier = "2026-11-02T14:59:59.999Z";
+  const run = { rule: "report", agent: "writer", state: "done", created_at: earlier };
+  const runs = [
+    { ...run, finished_at: midnight, usage: JSON.stringify({ input: 7, cost: 0.5 }) },
+    { ...run, finished_at: earlier },
+    { ...run, finished_at: null },
+    { ...run, finished_at: midnight, rule: null },
+    { ...run, finished_at: midnight, agent: null },
+    { state: "done", finished_at: midnight },
+    { ...run, state: "queued", attempts: 1, finished_at: midnight, usage: JSON.stringify({ output: 3 }) },
+    { ...run, state: "queued", attempts: 0 },
+    { ...run, state: "nothing", finished_at: midnight },
+  ];
+  evolve(view, [
+    fact(
+      1,
+      runs.map((row, i) => ({ table: "runs", key: String(i + 1), row: { ...row, id: i + 1 } })),
+    ),
+  ]);
+  const rules: Rules = {
+    timezone: "Asia/Tokyo",
+    rules: [
+      { name: "report", group: "report", to: "writer", when: { source: "app", types: ["*"] }, cwd: ".", tell: "never" },
+    ],
+    agents: { writer: { name: "Writer", worker: "local", use: "test", access: "read" } },
+    sources: {},
+    channels: {},
+    askFirst: [],
+    elsewhere: [],
+  };
+  const all = <T>(sql: string, params: SQLInputValue[] = []) => db.prepare(sql).all(...params) as T[];
+  const state = stateOf(Date.parse("2026-11-02T16:00:00.000Z"), undefined, rules, {
+    all,
+    view: () => {
+      throw new Error("unexpected card");
+    },
+    blocked: () => [],
+    unrouted: () => [],
+  });
+  assert.deepEqual(state.totals, {
+    running: 0,
+    queued: 2,
+    retrying: 1,
+    unknown: 0,
+    done: 6,
+    doneToday: 4,
+    nothing: 1,
+    attention: 0,
+    usage: { input: 7, output: 3, cost: 0.5 },
+  });
+  assert.equal(state.lines[0].totals.doneToday, 2);
+  assert.equal(state.agents[0].totals.doneToday, 2);
+});
+
 test("a draft overlays filtered reads without changing the base", () => {
   const base = evolve(empty(), [
     fact(1, [

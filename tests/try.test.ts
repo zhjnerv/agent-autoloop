@@ -127,12 +127,14 @@ test("only a failure since this try started counts", () => {
     ...fields,
   });
   const before = attemptsOf([run(1, 1)]);
-  assert.equal(newFailure([run(1, 1)], before), undefined, "still waiting for its retry");
-  assert.equal(newFailure([run(1, 2)], before)?.id, 1, "it failed again");
-  assert.equal(newFailure([run(2, 1)], before)?.id, 2, "a new run failed");
-  assert.equal(newFailure([run(3, 0)], before), undefined, "not tried yet");
-  assert.equal(newFailure([run(4, 1, { state: "claimed" })], before), undefined, "going again");
-  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before), undefined, "another rule");
-  assert.equal(waitingRetry([run(6, 1)])?.id, 6, "it did fail before, so it waits for the retry");
-  assert.equal(waitingRetry([run(7, 0)]), undefined, "queued but never tried: nothing has failed yet");
+  const routed = ["试一下"];
+  assert.equal(newFailure([run(1, 1)], before, routed), undefined, "still waiting for its retry");
+  assert.equal(newFailure([run(1, 2)], before, routed)?.id, 1, "it failed again");
+  assert.equal(newFailure([run(2, 1)], before, routed)?.id, 2, "a new run failed");
+  assert.equal(newFailure([run(3, 0)], before, routed), undefined, "not tried yet");
+  assert.equal(newFailure([run(4, 1, { state: "claimed" })], before, routed), undefined, "going again");
+  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before, routed), undefined, "another rule");
+  assert.equal(newFailure([run(5, 1, { rule: "别的" })], before, ["别的"])?.id, 5, "the trial rule was renamed");
+  assert.equal(waitingRetry([run(6, 1)], routed)?.id, 6, "it did fail before, so it waits for the retry");
+  assert.equal(waitingRetry([run(7, 0)], routed), undefined, "queued but never tried: nothing has failed yet");
 });

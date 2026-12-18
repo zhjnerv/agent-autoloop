@@ -2,8 +2,11 @@
 # Installs Agent 自动化中台: a clone in ~/.agent-autoloop/app, with nothing to build and nothing else to install.
 set -e
 PUBLISHED=https://github.com/KKKKhazix/agent-autoloop.git
+PUBLISHED_PATH=KKKKhazix/agent-autoloop
 REPO="${AGENT_AUTOLOOP_REPO:-$PUBLISHED}"
 ROOT="${AGENT_AUTOLOOP_HOME:-$HOME/.agent-autoloop}"
+# A relative symlink target would be resolved from the bin directory.
+case "$ROOT" in /*) ;; *) ROOT="$(pwd -P)/$ROOT" ;; esac
 APP="$ROOT/app"
 PROGRAM="$APP/bin/agent-autoloop.ts"
 
@@ -22,6 +25,16 @@ END
   exit 1
 }
 
+published_remote() {
+  normalized=$1
+  while [ "${normalized%/}" != "$normalized" ]; do normalized=${normalized%/}; done
+  normalized=${normalized%.git}
+  case "$normalized" in
+    "https://github.com/$PUBLISHED_PATH" | "git@github.com:$PUBLISHED_PATH" | "ssh://git@github.com/$PUBLISHED_PATH") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 command -v git >/dev/null || { echo "需要 git。"; exit 1; }
 command -v node >/dev/null || need_node "需要 Node.js 24 或更新，这台电脑上没找到。"
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' || need_node "需要 Node.js 24 或更新，现在是 $(node -v)。"
@@ -36,9 +49,9 @@ if [ -d "$APP/.git" ]; then
   from=$(git -C "$APP" config --get remote.origin.url || true)
 fi
 release=""
-if [ "$from" = "$PUBLISHED" ]; then
+if published_remote "$from"; then
   # On a line of its own: in a pipe, not getting an answer would look like there being no releases.
-  tags=$(git ls-remote --refs --tags "$PUBLISHED" 'v*')
+  tags=$(git ls-remote --refs --tags "$from" 'v*')
   release=$(printf '%s\n' "$tags" | sed -n 's#.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' |
     sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1)
 fi

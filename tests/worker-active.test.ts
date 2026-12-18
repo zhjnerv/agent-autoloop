@@ -43,7 +43,7 @@ test("polls with one recovered result and 4,488 historical directories", async (
   });
   try {
     assert.deepEqual(
-      worker.entries().map((entry) => entry.run),
+      (await worker.entries()).map((entry) => entry.run),
       [4489],
       "whoever holds the worker sees the run in hand before its first round",
     );
@@ -118,9 +118,9 @@ test("recovery retries a known run whose receipt file was temporarily unreadable
   fs.mkdirSync(dir, { recursive: true });
   const file = join(dir, "entry.json");
   fs.writeFileSync(file, JSON.stringify({ run: 4491, token: "receipt", dir, result: { outcome: "done" } }));
-  const read = fs.readFileSync;
+  const read = fs.promises.readFile;
   let blocked = true;
-  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+  t.mock.method(fs.promises, "readFile", async (...args: Parameters<typeof read>) => {
     if (args[0] === file && blocked) throw Object.assign(new Error("file busy"), { code: "EBUSY" });
     return read(...args);
   });
@@ -150,5 +150,115 @@ test("recovery retries a known run whose receipt file was temporarily unreadable
   blocked = false;
   await worker.tick();
   assert.deepEqual(receipts, [4491]);
+  await worker.tidy();
+});
+
+test("a pending recovery read yields to other work before polling for a job", async (t) => {
+  const dir = join(runs, "4492-1");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = join(dir, "entry.json");
+  fs.writeFileSync(file, JSON.stringify({ run: 4492, token: "receipt", dir, result: { outcome: "done" } }));
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = fs.promises.readFile;
+  t.mock.method(fs.promises, "readFile", async (...args: Parameters<typeof read>) => {
+    if (args[0] === file) {
+      blocked.resolve();
+      await release.promise;
+    }
+    return read(...args);
+  });
+  const calls: string[] = [];
+  const worker = createWorker({
+    name: "test",
+    hub: {
+      async work() {
+        calls.push("poll");
+        return { job: null, cancel: [] };
+      },
+      async started() {
+        return { ok: true };
+      },
+      async result(run) {
+        calls.push(`receipt ${run}`);
+        return { rejected: [] };
+      },
+    },
+  });
+  const first = worker.tick();
+  try {
+    const phase = await Promise.race([blocked.promise.then(() => "recovering"), first.then(() => "polled")]);
+    assert.equal(phase, "recovering");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+  } finally {
+    release.resolve();
+    await first;
+    await worker.tidy();
+  }
+  assert.deepEqual(calls, ["receipt 4492", "poll"]);
+});
+
+test("a result is released only once the hub's answer says what it applied", async () => {
+  const dir = join(runs, "4493-1");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = join(dir, "entry.json");
+  fs.writeFileSync(file, JSON.stringify({ run: 4493, token: "receipt", dir, result: { outcome: "done" } }));
+  // What a proxy in front of the hub can answer with a 200: a page that isn't JSON, nothing, or JSON that isn't the hub's.
+  const answers: (() => unknown)[] = [
+    () => {
+      throw new HubError(200, "中台 https://hub.example/v1/runs/4493/result 返回的成功响应不是 JSON");
+    },
+    () => null,
+    () => ({}),
+    () => ({ rejected: [] }),
+  ];
+  let receipts = 0;
+  const worker = createWorker({
+    name: "test",
+    hub: {
+      async work() {
+        return { job: null, cancel: [] };
+      },
+      async started() {
+        return { ok: true };
+      },
+      async result(): Promise<any> {
+        return answers[receipts++]!();
+      },
+    },
+  });
+  for (let round = 1; round <= 3; round++) {
+    await worker.tick();
+    assert.equal(receipts, round);
+    assert.ok(fs.existsSync(file), `an unconfirmed hand-in (${round}) keeps the result to send again`);
+  }
+  await worker.tick();
+  assert.equal(receipts, 4);
+  assert.ok(!fs.existsSync(file), "the hub's own answer releases it");
+  await worker.tidy();
+});
+
+test("a result the hub refuses outright is still dropped", async () => {
+  const dir = join(runs, "4494-1");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = join(dir, "entry.json");
+  fs.writeFileSync(file, JSON.stringify({ run: 4494, token: "receipt", dir, result: { outcome: "done" } }));
+  const worker = createWorker({
+    name: "test",
+    hub: {
+      async work() {
+        return { job: null, cancel: [] };
+      },
+      async started() {
+        return { ok: true };
+      },
+      async result() {
+        throw new HubError(409, "这一次执行已经交过不一样的结果");
+      },
+    },
+  });
+  await worker.tick();
+  assert.ok(!fs.existsSync(file));
   await worker.tidy();
 });

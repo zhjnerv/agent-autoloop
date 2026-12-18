@@ -41,7 +41,7 @@ export function cantListen(error: NodeJS.ErrnoException, platform = process.plat
 
 export function readConfig(): Config {
   if (!existsSync(CONFIG_FILE)) throw new Error("还没装好：先运行 agent-autoloop init");
-  return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) as Config;
+  return JSON.parse(readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, "")) as Config;
 }
 
 export function writeConfig(config: Config) {

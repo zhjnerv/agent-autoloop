@@ -5,7 +5,7 @@ import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { iso, type Row, type View } from "./evolve.ts";
 import { agentsOf, cancels, cardView, configuration, eventOutcome } from "./query.ts";
 import { eventRule, ruleOf } from "./rules.ts";
-import { isAsk } from "../protocol/validate.ts";
+import { isAsk, MAX_BODY } from "../protocol/validate.ts";
 
 export type Services = {
   now(): number;
@@ -17,7 +17,7 @@ export type Services = {
   /** What a pause has kept from a rule since it began and nothing has made up yet, newest first: how many, and the
    * latest of them, or all of them. */
   skipped(rule: string, since: string, everything?: boolean): { count: number; events: Row[] };
-  ruleRuns(rule: string, before?: number): { runs: Row[]; nextBefore: number | null };
+  ruleRuns(rule?: string, before?: number): { runs: Row[]; nextBefore: number | null };
   why(id: number): unknown;
   card(token: string): Row | undefined;
   wait(until: number, signal: AbortSignal): Promise<void>;
@@ -25,7 +25,6 @@ export type Services = {
   adapt(source: string, headers: Headers, body: string): Promise<unknown[]>;
 };
 
-const MAX_BODY = 1024 * 1024;
 const MAX_WAIT_SECONDS = 50;
 const LINK_LIFETIME = 7 * 86400_000;
 const CARD_LINK = /^\/c\/([A-Za-z0-9_-]{1,64})$/;
@@ -113,7 +112,8 @@ async function cardAtLink(call: Call, linkToken: string) {
   }
   if (request.method === "GET") return new Response(cardPage(cardView(card, environment)), { headers: PAGE_HEADERS });
   const form = new URLSearchParams(await readText(request));
-  const choice = form.has("choice") && { choice: Number(form.get("choice")) };
+  const raw = form.get("choice");
+  const choice = raw !== null && { choice: /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : NaN };
   act(call, "answer", card.id, { ...choice, text: form.get("text") ?? undefined, by: "链接" });
   return new Response(null, { status: 303, headers: { location: call.url.pathname, ...NO_STORE } });
 }
@@ -329,8 +329,9 @@ async function route(call: Call): Promise<Response> {
   if (method === "POST" && ruleControl) return control(call, ruleControl[1], ruleControl[2]);
   if (method === "GET" && path === "/v1/runs") {
     requireKey(call, "owner");
-    const rule = call.url.searchParams.get("rule");
-    if (!rule) throw new InputError("缺规则名");
+    const named = call.url.searchParams.get("rule");
+    if (named === "") throw new InputError("缺规则名");
+    const rule = named ?? undefined;
     const before = call.url.searchParams.get("before");
     if (before !== null && (!POSITIVE_ID.test(before) || !Number.isSafeInteger(Number(before))))
       throw new InputError("编号不正确");

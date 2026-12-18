@@ -1,8 +1,9 @@
 // Listing earlier runs with `agent-autoloop runs`. Failure modes: only the newest page is ever read, so a rule's runs
 // from yesterday never show and `why` can't be given their number; a run still going, or an old one still unsettled that the
 // hub adds to its first page, is listed twice or out of order; the next page skips or repeats a run; a page number that
-// isn't one reaches the hub; a new CLI can't page on an older hub or silently ignores a failed history request; the shell
-// drops the rule filter when a printed next-page command is copied.
+// isn't one reaches the hub; a new CLI can't page on an older hub or silently ignores a failed history request; a newer
+// hub's next-page cursor is thrown away, so only the first group of a rule's runs is ever reachable; the shell drops the
+// rule filter when a printed next-page command is copied; an empty list outside a rule prints a broken sentence.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -71,8 +72,33 @@ test("a rule's runs older than the first page are found, and the next page start
   assert.equal(last.more, null);
 });
 
-test("an older hub still pages by rule, while a failed request to a newer hub is reported", async () => {
+test("a newer hub answers one rule's runs in one request, an older one pages, and a failed request is reported", async () => {
   const { page } = hub(100);
+  const newer = {
+    state: page,
+    ruleRuns: async (rule?: string, before?: number) => {
+      const older = ids(40, 1).filter((id) => id % 7 === 0 && (before === undefined || id < before));
+      return {
+        now,
+        timezone: "Asia/Shanghai",
+        runs: older.slice(0, 3).map((id) => run(id, rule!)),
+        hasMore: older.length > 3,
+        nextBefore: older.length > 3 ? older[2] : null,
+      };
+    },
+  };
+  const first = await readRuns(newer, "B");
+  assert.deepEqual(
+    first.runs.map((one: any) => one.id),
+    [35, 28, 21],
+  );
+  assert.equal(first.more, 21);
+  const rest = await readRuns(newer, "B", first.more!);
+  assert.deepEqual(
+    rest.runs.map((one: any) => one.id),
+    [14, 7],
+  );
+  assert.equal(rest.more, null);
   const old = {
     state: page,
     ruleRuns: async () => {
@@ -96,6 +122,43 @@ test("an older hub still pages by rule, while a failed request to a newer hub is
     ),
     { status: 500 },
   );
+});
+
+test("a newer hub answers runs across rules in one request", async () => {
+  const asked: { rule?: string; before?: number }[] = [];
+  const newer = {
+    state: async () => {
+      throw new Error("the full state endpoint must not be read");
+    },
+    ruleRuns: async (rule?: string, before?: number) => {
+      asked.push({ rule, before });
+      return { now, timezone: "Asia/Shanghai", runs: [run(9, "A"), run(8, "B")], nextBefore: 8 };
+    },
+  };
+  const found = await readRuns(newer, undefined, 10);
+  assert.deepEqual(
+    found.runs.map((one: any) => one.id),
+    [9, 8],
+  );
+  assert.equal(found.more, 8);
+  assert.deepEqual(asked, [{ rule: undefined, before: 10 }]);
+});
+
+test("a hub that still needs a rule name is paged through state when none is given; a named rule's refusal is reported", async () => {
+  const { page, asked } = hub(100);
+  const needsRule = {
+    state: page,
+    ruleRuns: async () => {
+      throw new HubError(400, "缺规则名");
+    },
+  };
+  const found = await readRuns(needsRule, undefined, 50);
+  assert.deepEqual(
+    found.runs.map((one: any) => one.id),
+    ids(49, 30),
+  );
+  assert.deepEqual(asked, [50]);
+  await assert.rejects(readRuns(needsRule, "B", 50), { status: 400 });
 });
 
 test("--before starts the list there", async () => {
@@ -129,6 +192,8 @@ test("each run is one entry with its number, how it ended and its rule; more say
   assert.match(text, /agent-autoloop runs A --before 29/);
   const none = runsText(await findRuns(page, { rule: "C" }), { rule: "C", color: false, columns: 100 });
   assert.match(none, /「C」没有做完的轮次/);
+  const bare = runsText(await findRuns(hub(0).page, {}), { color: false, columns: 100 });
+  assert.equal(bare, "还没有做完的轮次。");
 });
 
 test("a next-page command keeps a rule starting with # as a shell argument", () => {

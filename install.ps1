@@ -2,8 +2,10 @@
 $ErrorActionPreference = 'Stop'
 $installArgs = @($args)
 $published = 'https://github.com/KKKKhazix/agent-autoloop.git'
+$publishedPath = 'KKKKhazix/agent-autoloop'
 $repository = if ($env:AGENT_AUTOLOOP_REPO) { $env:AGENT_AUTOLOOP_REPO } else { $published }
-$installRoot = if ($env:AGENT_AUTOLOOP_HOME) { [IO.Path]::GetFullPath($env:AGENT_AUTOLOOP_HOME) } else { Join-Path $env:USERPROFILE '.agent-autoloop' }
+# Set-Location changes PowerShell's location and the working directory of child processes, but .NET can still see the old one.
+$installRoot = if ($env:AGENT_AUTOLOOP_HOME) { [IO.Path]::GetFullPath([IO.Path]::Combine($PWD.ProviderPath, $env:AGENT_AUTOLOOP_HOME)) } else { Join-Path $env:USERPROFILE '.agent-autoloop' }
 $app = Join-Path $installRoot 'app'
 $program = Join-Path $app 'bin\agent-autoloop.ts'
 $node = (Get-Command node.exe -ErrorAction Stop).Source
@@ -18,14 +20,16 @@ function Invoke-RepoGit {
 
 [IO.Directory]::CreateDirectory($installRoot) | Out-Null
 $from = $repository
-if (Test-Path (Join-Path $app '.git')) { $from = Invoke-RepoGit -C $app config --get remote.origin.url }
+if (Test-Path -LiteralPath (Join-Path $app '.git')) { $from = Invoke-RepoGit -C $app config --get remote.origin.url }
 $release = $null
-if ($from -eq $published) {
-    $tags = Invoke-RepoGit ls-remote --refs --tags $published 'v*'
+$normalizedFrom = $from.Trim().TrimEnd('/') -creplace '\.git$', ''
+$publishedRemotes = @("https://github.com/$publishedPath", "git@github.com:$publishedPath", "ssh://git@github.com/$publishedPath")
+if ($publishedRemotes -ccontains $normalizedFrom) {
+    $tags = Invoke-RepoGit ls-remote --refs --tags $from 'v*'
     $versions = @($tags | ForEach-Object { if ($_ -match 'refs/tags/(v\d+\.\d+\.\d+)$') { $Matches[1] } } | Sort-Object { [version]$_.Substring(1) })
     if ($versions.Count) { $release = $versions[-1] }
 }
-if (!(Test-Path (Join-Path $app '.git'))) {
+if (!(Test-Path -LiteralPath (Join-Path $app '.git'))) {
     $clone = @('-c', 'core.autocrlf=false', '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1')
     if ($release) { $clone += @('--branch', $release) }
     Invoke-RepoGit @clone -- $repository $app
@@ -47,7 +51,7 @@ if (!$env:AGENT_AUTOLOOP_HOME) {
 
 if ($installArgs.Count -and $installArgs[0] -eq 'join') {
     & $node --disable-warning=ExperimentalWarning $program @installArgs
-} elseif (Test-Path (Join-Path $installRoot 'config.json')) {
+} elseif (Test-Path -LiteralPath (Join-Path $installRoot 'config.json')) {
     Write-Host '更新好了。'
     if ('--no-service' -notin $installArgs) { & $node --disable-warning=ExperimentalWarning $program service install }
 } else {

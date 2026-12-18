@@ -53,8 +53,17 @@ test("wire schemas agree with event and receipt boundaries", () => {
     }
     assert.equal(checkSchema("event", input).length === 0, accepted);
   }
+  const limitedUntil = "2030-01-01T01:00:00Z";
   for (const input of [
     { outcome: "done" },
+    { outcome: "nothing" },
+    { outcome: "failed" },
+    { outcome: "cancelled" },
+    { outcome: "done", limitedUntil },
+    { outcome: "nothing", limitedUntil },
+    { outcome: "failed", limitedUntil },
+    { outcome: "cancelled", limitedUntil },
+    { outcome: "failed", limitedUntil: "2030-01-01T01:00:00" },
     { outcome: "done", events: [{ id: "x", type: "app.changed" }] },
     { outcome: "unknown" },
     { outcome: "done", ask: [{ title: "选", text: "内容", options: ["一"] }] },
@@ -71,7 +80,7 @@ test("wire schemas agree with event and receipt boundaries", () => {
     } catch {
       accepted = false;
     }
-    assert.equal(checkSchema("result", input).length === 0, accepted);
+    assert.equal(checkSchema("result", input).length === 0, accepted, JSON.stringify(input));
   }
 });
 
@@ -89,6 +98,8 @@ test("published text limits count Unicode characters, including astral code poin
   const event = { id: "x", type: "one", summary: "😀".repeat(200) };
   assert.deepEqual(checkSchema("event", event), []);
   assert.equal(parseEvent(event).summary, event.summary);
+  // Without the limit in it, a type one character too long reads as one written with the wrong characters.
+  assert.throws(() => parseEvent({ id: "x", type: "a".repeat(65) }), /64/);
   assert.deepEqual(checkSchema("tell-source", { key: "unicode", text: "😀".repeat(20000) }), []);
   const receipt = { outcome: "done", summary: "😀".repeat(500) };
   assert.deepEqual(checkSchema("result", receipt), []);

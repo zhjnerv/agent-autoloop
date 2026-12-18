@@ -698,12 +698,26 @@ test("a report of starting is bounded, and a refused one changes nothing", () =>
     ])!;
     return [row.session, row.link];
   };
-  for (const bad of [{ session: 42 }, { link: {} }, { session: "s".repeat(501) }, { link: "l".repeat(501) }])
+  for (const bad of [
+    { session: 42 },
+    { link: {} },
+    { session: "s".repeat(501) },
+    { link: "l".repeat(501) },
+    { session: "s".repeat(500) + "😀" },
+    { link: "l".repeat(500) + "😀" },
+  ]) {
     assert.throws(() => started(job.run, job.token, bad, at(1)), InputError, JSON.stringify(bad));
-  assert.deepEqual(reported(), [null, null]);
+    assert.deepEqual(reported(), [null, null]);
+  }
   // The limit itself is allowed.
   started(job.run, job.token, { session: "s".repeat(500), link: "l".repeat(500) }, at(1));
   assert.deepEqual(reported(), ["s".repeat(500), "l".repeat(500)]);
+  const session = "s".repeat(499) + "😀";
+  const link = "😀".repeat(500);
+  started(job.run, job.token, { session, link }, at(2));
+  assert.deepEqual(reported(), [session, link]);
+  assert.throws(() => started(job.run, job.token, { session: "new", link: link + "😀" }, at(3)), InputError);
+  assert.deepEqual(reported(), [session, link]);
 });
 
 test("a run's usage and session are kept", () => {

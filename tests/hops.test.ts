@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { World, rules } from "../sim/world.ts";
 import { rows } from "../kernel/evolve.ts";
+import { blocked, unrouted } from "../kernel/query.ts";
 import { parseEvent } from "../protocol/validate.ts";
 import { checkSchema } from "../protocol/schema.ts";
 test("published event schema accepts the same depth as the runtime", () => {
@@ -19,15 +20,30 @@ test("receipt events cannot forge hops; over eight is recorded without dispatch"
   const r = structuredClone(rules);
   r.rules[0].emits = { source: "app", types: ["one"] };
   w.call("rules", r);
-  w.call("ingest", "app", { id: "loop", type: "one", hops: 8 });
+  w.call("ingest", "app", { id: "loop", type: "one", subject: "#task", hops: 8 });
   const job = w.call("claimNext", "w1", "c");
   assert.equal(job.context.events[0].hops, 8);
-  w.call("finish", job.run, job.token, { outcome: "done", events: [{ id: "next", type: "one", hops: 0 }] });
+  w.call("finish", job.run, job.token, {
+    outcome: "done",
+    events: [{ id: "next", type: "one", subject: "#next", hops: 0 }],
+  });
   const e = rows(w.view, "events").find((e) => e.key === "next")!;
   assert.equal(e.hops, 9);
   assert.equal(e.routed, "[]");
+  assert.equal(e.blocked, "hops");
+  assert.equal(e.blocked_limit, 8);
+  assert.equal(e.origin_run, job.run);
+  assert.ok(!unrouted(w.view).some((event) => event.id === e.id));
+  assert.deepEqual(
+    blocked(w.view).map((event) => event.id),
+    [e.id],
+  );
   assert.equal(w.call("claimNext", "w1", "d"), null);
-  assert.ok(rows(w.view, "cards").some((c) => c.text.includes("8")));
+  assert.ok(
+    rows(w.view, "cards").some(
+      (card) => card.text === `第 ${job.run} 轮发出的 one #next 是第 9 层，已记录，没有派发。`,
+    ),
+  );
 });
 test("answers and timers inherit the original chain depth", () => {
   const w = new World();

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { HOME, RULES_FILE } from "./home.ts";
 import { privateDirectory } from "./files.ts";
-import { ruleHistory, skippedOf, stateOf as state, viewStatements } from "./state.ts";
+import { runHistory, skippedOf, stateOf as state, viewStatements } from "./state.ts";
 import { cardHash, digest, whose as keyHolder } from "../kernel/credentials.ts";
 import { decide } from "../kernel/decide.ts";
 import { NotFound } from "../kernel/errors.ts";
@@ -69,10 +69,14 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS projection_delivery_latest
     ON projections(collection, json_extract(data,'$.channel'), json_extract(data,'$.card_id'))
     WHERE collection='deliveries';
-  CREATE INDEX IF NOT EXISTS projection_run_spending
+  DROP INDEX IF EXISTS projection_run_spending;
+  CREATE INDEX IF NOT EXISTS projection_run_spending_attempts
     ON projections(collection, json_extract(data,'$.finished_at'), json_extract(data,'$.claimed_at'),
-      json_extract(data,'$.usage'))
+      json_extract(data,'$.usage'), json_extract(data,'$.attempts'))
     WHERE collection='runs';
+  CREATE INDEX IF NOT EXISTS projection_event_blocked
+    ON projections(collection, json_extract(data,'$.blocked'), json_extract(data,'$.id'))
+    WHERE collection='events';
 `);
 
 export const all = <T>(sql: string, params: SQLInputValue[] = []) =>
@@ -163,15 +167,16 @@ export function cardByToken(token: string) {
 
 export const view = (card: Row, ref: string | null = null, links = false) =>
   query.cardView(card, environment, ref, links);
+export const blocked = (limit = 20) => query.blocked(getView(), limit);
 export const unrouted = (limit = 20) => query.unrouted(getView(), limit);
 export const skipped = (rule: string, since: string, everything = false) => skippedOf(all, rule, since, everything);
-export const runsOfRule = (rule: string, before?: number) => snapshot(() => ruleHistory(all, rules, rule, before));
+export const runsOfRule = (rule?: string, before?: number) => snapshot(() => runHistory(all, rules, rule, before));
 
 /** Read in one snapshot: its seq is where the log stood for all of it, for a client to go on in /v1/stream from. */
 export function stateOf(now = Date.now(), before?: number) {
   return snapshot(() => {
     const latest = getView();
-    return { seq: latest.seq, ...state(now, before, query.configuration(latest), { all, view, unrouted }) };
+    return { seq: latest.seq, ...state(now, before, query.configuration(latest), { all, view, blocked, unrouted }) };
   });
 }
 

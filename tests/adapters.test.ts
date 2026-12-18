@@ -9,7 +9,7 @@
 // new session for it; what Claude said before a background task ended is taken for its answer, or starts the wait for a
 // turn that won't exit; the raw messages of a broken Claude run become the reason it failed. A receipt an Agent wrote
 // and then lost because a background task called it back for another turn is dropped, so the card it asked for never
-// exists and the work looks untouched; or, carried along, it replaces one the last turn wrote wrongly, so a cancelled
+// exists and the work looks untouched; or, carried along, it replaces one a later turn wrote wrongly, so a cancelled
 // review comes back. Claude's tokens leave out what it read from its cache while the others' count it, so the same
 // work reads as a fraction of Codex's. A line of output that's JSON
 // but no message, like `null`, stops a plugin reading anything. A command line's placeholder pass rewrites the prompt
@@ -20,12 +20,15 @@
 // missing for a moment, as while an update reinstalls it, stays missing until the worker restarts, and keeps handing out
 // a path it found after an update deleted that program. The Codex the desktop app installs is missed once an update
 // leaves PATH naming the folder it deleted, and a lookup that runs while that update empties the folder throws the
-// lookup out instead of skipping the folder. A program a terminal finds only because ~/.zshrc or ~/.bashrc puts its
-// folder on PATH is missing for a worker launchd or systemd started.
+// lookup out instead of skipping the folder. An app that runs codex from inside its Microsoft Store package stops
+// copying it out, so the last copy it left behind is started as the newest: a codex a month old that doesn't know the
+// model the machine's config names. A program a terminal finds only because ~/.zshrc or ~/.bashrc puts its folder on
+// PATH is missing for a worker launchd or systemd started.
 // Claude at its usage limit doesn't say when it resets, so the hub keeps handing it rounds that fail within seconds.
+// Codex at its usage limit says when it resets only in words, so the hub retries it for days and then gives the work up.
 import assert from "node:assert/strict";
-import { mkdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setup } from "./helpers.ts";
 import { readMessage, resultFrom } from "../worker/contract.ts";
@@ -290,7 +293,15 @@ test("Claude Code: a receipt it wrote isn't lost when a background task calls it
     const message = readMessage(claude.read(stream(init, earlier, init, said(last)), 0, "").text!);
     assert.equal(message.receipt, undefined, "the older receipt stands in for the one it got wrong");
     assert.ok(message.problem, "and it isn't asked to write its own again");
+    // One more callback without a receipt must still leave that cancellation for repair.
+    const again = stream(init, earlier, init, said(last), init, said("没事可做：已取消"));
+    const handed = resultFrom(readMessage(claude.read(again, 0, "").text!), {});
+    assert.equal(handed.problem, message.problem, "the broken cancellation was lost on the next callback");
+    assert.equal(handed.result.later, undefined);
+    assert.equal(handed.result.summary, "已取消");
   }
+  const ordinary = stream(init, earlier, init, said('状态\n```json\n{"count":1}\n```'), init, said("完成"));
+  assert.deepEqual(readMessage(claude.read(ordinary, 0, "").text!).receipt, readMessage(earlier.result).receipt);
 });
 
 test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
@@ -364,6 +375,70 @@ test("Codex: only a finished turn's last message is its answer", () => {
   });
   assert.equal(codex.read("", 1, "cannot resume: active writer").error, "cannot resume: active writer");
   assert.equal(codex.link!("t"), "codex://threads/t");
+});
+
+test("Codex: at its usage limit it says when that resets", () => {
+  // Cut down from a real codex-cli 0.172.0 run on 2026-12-06. It writes the time in the machine's own zone, and only the
+  // time when that is today.
+  const lines = (...events: object[]) => events.map((e) => JSON.stringify(e)).join("\n");
+  const refused = (when: string) => {
+    const message = `You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again ${when}`;
+    const thread = { type: "thread.started", thread_id: "t" };
+    return lines(
+      thread,
+      { type: "turn.started" },
+      { type: "error", message },
+      { type: "turn.failed", error: { message } },
+    );
+  };
+  const reading = codex.read(refused("at Dec 10th, 2026 1:26 AM."), 1, "");
+  assert.match(reading.error!, /usage limit/);
+  assert.equal(reading.limitedUntil, new Date(2026, 11, 10, 1, 26).toISOString());
+  const tonight = new Date();
+  tonight.setHours(23, 59, 0, 0);
+  assert.equal(codex.read(refused("at 11:59 PM."), 1, "").limitedUntil, tonight.toISOString());
+  const unsaid = Date.parse(codex.read(refused("later."), 1, "").limitedUntil!) - Date.now();
+  assert.ok(unsaid > 59 * 60_000 && unsaid <= 60 * 60_000, "no time given: an hour");
+  const other = codex.read(lines({ type: "turn.failed", error: { message: "额度用完了" } }), 1, "");
+  assert.equal(other.limitedUntil, undefined, "any other error is retried as before");
+  // Only Codex's own failure says so: the agent's words in a turn that then failed can't hold the agent back.
+  const said = codex.read(
+    lines(
+      { type: "thread.started", thread_id: "t" },
+      { type: "turn.started" },
+      {
+        type: "item.completed",
+        item: { type: "agent_message", text: "You’ve hit your usage limit. Try again at Dec 14th, 2026 1:26 AM." },
+      },
+      { type: "turn.failed", error: { message: "stream disconnected" } },
+    ),
+    1,
+    "",
+  );
+  assert.equal(said.limitedUntil, undefined, "what the agent wrote is not Codex saying it");
+});
+
+test("Codex: the plans whose limit says Try again at are read too, and a time already gone by stays gone by", (t) => {
+  // Enterprise and Edu, and a plan Codex doesn't know, start the sentence there instead of after "or" (codex-rs
+  // protocol/src/error.rs, retry_suffix). Codex gives only the time when the reset falls on its own today, so a time
+  // already past when the worker reads it, as after the Mac slept through it, is a limit that is over, not tomorrow's.
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 13, 14, 0) });
+  const until = (when: string) => {
+    const message = `You’ve hit your usage limit. Try again ${when}`;
+    const events = [
+      { type: "thread.started", thread_id: "t" },
+      { type: "turn.failed", error: { message } },
+    ];
+    return codex.read(events.map((event) => JSON.stringify(event)).join("\n"), 1, "").limitedUntil;
+  };
+  assert.equal(until("at Dec 14th, 2026 1:26 AM."), new Date(2026, 11, 14, 1, 26).toISOString());
+  assert.equal(until("at 3:05 PM."), new Date(2026, 11, 13, 15, 5).toISOString());
+  assert.equal(
+    until("at 1:26 PM."),
+    new Date(2026, 11, 13, 13, 26).toISOString(),
+    "past: the hub tries again as usual",
+  );
+  assert.equal(until("later."), new Date(2026, 11, 13, 15, 0).toISOString(), "no time given: an hour");
 });
 
 test("Codex: a turn that got going says so, however it ended; one that never did doesn't", () => {
@@ -480,6 +555,48 @@ test("a program the app moved is found where it keeps it now, newest first", () 
       [join(today, "codex.exe"), join(yesterday, "codex.exe")],
       "the newest folder the app kept a codex.exe in comes first",
     );
+  } finally {
+    if (usual === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = usual;
+  }
+});
+
+test("a codex the app runs from its package comes before the copies it stopped refreshing", () => {
+  const local = setup("adapters-codex-package");
+  const copied = join(local, "OpenAI", "Codex", "bin", "5b4923dff14fbe66", "codex.exe");
+  // The package sits in a folder this account can't list, named for a version that changes with every update. Here it
+  // is a folder beside the rest only so the test can make it; nothing but the links below says where it is.
+  const resources = join(local, "elsewhere", "OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0", "app", "resources");
+  const packaged = join(resources, "codex.exe");
+  // What Windows keeps for the package under the account's own folder: one link per command the package declares, each
+  // naming a program inside it, and none of them codex.exe.
+  const aliases = join(local, "Microsoft", "WindowsApps", "OpenAI.Codex_2p2nqsd0c76g0");
+  for (const folder of [dirname(copied), resources, join(resources, "plugins", "chrome"), aliases])
+    mkdirSync(folder, { recursive: true });
+  for (const program of [copied, packaged]) writeFileSync(program, "");
+  symlinkSync(join(resources, "codex-command-runner.exe"), join(aliases, "codex-core-command-runner.exe"));
+  symlinkSync(
+    join(resources, "plugins", "chrome", "extension-host.exe"),
+    join(aliases, "codex-chrome-native-host.exe"),
+  );
+  // Not every name there is a link, and a link doesn't have to lead into the package: neither is where codex is.
+  writeFileSync(join(aliases, "desktop.ini"), "");
+  symlinkSync(join(local, "elsewhere", "other.exe"), join(aliases, "other.exe"));
+  const stamp = (file: string, time: string) => utimesSync(file, new Date(time), new Date(time));
+  stamp(copied, "2026-11-10T00:36:00Z");
+  stamp(packaged, "2026-12-11T20:01:00Z");
+  const usual = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  try {
+    assert.deepEqual(
+      inTheApp().slice(0, 2),
+      [packaged, copied],
+      "the app's own codex is newer than the last copy it left behind, and is named once",
+    );
+    // An app that still copies codex out leaves a copy no older than its own, and that copy is the one known to start
+    // from outside the package.
+    stamp(copied, "2026-12-11T20:01:00Z");
+    assert.deepEqual(inTheApp().slice(0, 2), [copied, packaged], "a copy as new as the app's own stays first");
   } finally {
     if (usual === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = usual;

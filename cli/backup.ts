@@ -24,22 +24,43 @@ async function copyDatabase(from: string, to: string) {
   chmodSync(to, 0o600);
 }
 
-/** Writes a backup folder nothing exists in yet: the database first, then whichever of the files are there. */
+/** What a backup that failed leaves in `target`: all of a folder it made, and in one that was there only what it writes. */
+function removeWritten(target: string, existed: boolean) {
+  if (!existed) return rmSync(target, { recursive: true, force: true });
+  const names = [DB, `${DB}-journal`, `${DB}-wal`, `${DB}-shm`, ...FILES];
+  for (const name of names) rmSync(path.join(target, name), { force: true });
+}
+
+/** Writes the database and its key to an empty folder, along with whichever optional files are there. */
 export async function backup(home: string, target: string) {
   const database = path.join(home, DB);
   if (!existsSync(database)) throw new Error("还没装好：先运行 agent-autoloop init");
-  if (existsSync(target) && readdirSync(target).length) throw new Error(`备份目录不是空的：${target}`);
-  privateDirectory(target);
-  await copyDatabase(database, path.join(target, DB));
-  const files = [DB];
-  for (const name of FILES) {
-    const from = path.join(home, name);
-    if (!existsSync(from)) continue;
-    copyFileSync(from, path.join(target, name));
-    chmodSync(path.join(target, name), 0o600);
-    files.push(name);
+  if (!existsSync(path.join(home, KEY))) throw new Error(`缺 ${KEY}，无法备份。请先找回与 ${DB} 配套的原密钥。`);
+  const existed = existsSync(target);
+  if (existed && readdirSync(target).length) throw new Error(`备份目录不是空的：${target}`);
+  try {
+    privateDirectory(target);
+    await copyDatabase(database, path.join(target, DB));
+    const files = [DB];
+    for (const name of FILES) {
+      const from = path.join(home, name);
+      // The key could have disappeared while the database was being copied. Its copy must still succeed.
+      if (name !== KEY && !existsSync(from)) continue;
+      copyFileSync(from, path.join(target, name));
+      chmodSync(path.join(target, name), 0o600);
+      files.push(name);
+    }
+    return { target, files };
+  } catch (error) {
+    // Half a backup, the key perhaps in it, would make the next try at this folder fail as "not empty".
+    try {
+      removeWritten(target, existed);
+    } catch (cleanup) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${reason}；写了一半的 ${target} 没清掉，重试前先清空它：${String(cleanup)}`, { cause: error });
+    }
+    throw error;
   }
-  return { target, files };
 }
 
 function readableBackup(source: string) {

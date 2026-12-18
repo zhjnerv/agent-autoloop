@@ -43,7 +43,7 @@ const worker = createWorker({
     started: async () => ({}),
     result: async (run: number, _token: string, body: unknown) => {
       results.set(run, body);
-      return {};
+      return { rejected: [] };
     },
   } as any,
 });

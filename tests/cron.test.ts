@@ -1,7 +1,8 @@
 // When a schedule comes next, in the rules' time zone. Failure cases: a malformed schedule is taken; 7 isn't Sunday; a day
-// and a weekday both given don't take either; the wall clock is read in the wrong zone; a moment that doesn't exist on the
-// day clocks go forward fires at a shifted time, or one that happens twice on the day they go back fires twice; a
-// schedule that never comes (February 30) never returns; a zone that skips midnight itself still has a day start.
+// and a weekday both given don't take either, while one written with a step counts as starred and so keeps both matching;
+// the wall clock is read in the wrong zone; a moment that doesn't exist on the day clocks go forward fires at a shifted
+// time, or one that happens twice on the day they go back fires twice; a schedule that never comes (February 30) never
+// returns, or a leap day on a weekend is mistaken for one; a zone that skips midnight itself still has a day start.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dayStart, describeCron, latestBefore, nextRun, parseCron } from "../kernel/cron.ts";
@@ -42,6 +43,12 @@ test("weekdays and days of the month work as in cron", () => {
   // 2026-10-20 is a Tuesday and comes before the 25th: either matches when both are given.
   assert.equal(next("0 0 25 * 2", "2026-10-18T00:00:00Z", "UTC"), "2026-10-20T00:00:00.000Z");
   assert.equal(next("0 0 1 1 *", "2026-10-18T00:00:00Z", "UTC"), "2027-01-01T00:00:00.000Z");
+  // A field written with a step starts with *, so as in cron it isn't the either-or case: both have to match. Here that
+  // puts the fifth back to the 26th, a Monday that is also one of the days */5 names; the 19th is only a Monday.
+  assert.equal(next("0 0 */5 * 1", "2026-10-18T00:00:00Z", "UTC"), "2026-10-26T00:00:00.000Z");
+  // And the same the other way round: */2 names Sunday, Tuesday, Thursday and Saturday, so the first of a month has to
+  // fall on one of them. 2026-11-01 is a Sunday; the 20th of October is a Tuesday that isn't the first.
+  assert.equal(next("0 0 1 * */2", "2026-10-18T00:00:00Z", "UTC"), "2026-11-01T00:00:00.000Z");
 });
 
 test("a moment that doesn't exist is skipped, and one that happens twice runs the first time only", () => {
@@ -49,6 +56,10 @@ test("a moment that doesn't exist is skipped, and one that happens twice runs th
   assert.equal(next("30 2 8 3 *", "2026-03-01T00:00:00Z", "America/New_York"), "2027-03-08T07:30:00.000Z");
   assert.equal(next("30 1 1 11 *", "2026-10-31T00:00:00Z", "America/New_York"), "2026-11-01T05:30:00.000Z");
   assert.equal(next("30 1 1 11 *", "2026-11-01T05:30:00Z", "America/New_York"), "2027-11-01T05:30:00.000Z");
+});
+
+test("a weekend leap day can skip a non-leap century year", () => {
+  assert.equal(next("0 9 29 2 */6", "2088-02-29T09:00:00Z", "UTC"), "2116-02-29T09:00:00.000Z");
 });
 
 test("a schedule that never comes says so", () => {

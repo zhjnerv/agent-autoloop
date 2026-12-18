@@ -147,11 +147,27 @@ export function runRows(state: any, runs: any[], { color, columns }: { color: bo
     out.push(
       `  ${dim(pad(ended[index], timeRoom))} ${dim(pad(`#${run.id}`, runRoom))} ${style(pad(label, lookRoom))} ${run.rule}`,
     );
+    // A stopped round keeps its events linked to it, so nothing dispatches them again: say so, or nobody knows work was dropped.
+    // One stopped because its rule is gone already says so, and the command would name a rule that no longer exists. A page
+    // of one rule's runs carries no rule list: what can't be told is offered as before.
+    const ruleKept = !state.lines || state.lines.some((line: any) => line.name === run.rule);
+    // A parallel rule's round is one matter's, and a run without it lands on another: the subject goes in the command.
+    const subjects = new Set<string>((run.events ?? []).map((event: any) => event.subject));
+    const [subject] = subjects;
+    const about = subjects.size === 1 && subject ? ` --subject ${shellWord(subject)}` : "";
+    const stranded =
+      run.state === "cancelled" && run.eventCount > 0 && ruleKept
+        ? `名下 ${run.eventCount} 条事件不会再派发，要再做：agent-autoloop run ${shellWord(run.rule)}${about}`
+        : null;
     const outcome = run.error || run.summary;
-    if (!outcome) return;
-    const look = run.error ? red : run.state === "nothing" ? dim : (text: string) => text;
+    if (!outcome && !stranded) return;
     const indent = " ".repeat(width(before));
-    for (const line of wrap(unlinked(outcome), room - indent.length, 2)) out.push(indent + look(line));
+    if (outcome) {
+      const look = run.error ? red : run.state === "nothing" ? dim : (text: string) => text;
+      for (const line of wrap(unlinked(outcome), room - indent.length, 2)) out.push(indent + look(line));
+    }
+    // Not cut short: what's left out of a command copied from here is a different command.
+    if (stranded) for (const line of wrap(stranded, room - indent.length)) out.push(indent + dim(line));
   });
   return out;
 }
@@ -194,7 +210,9 @@ export function render(state: any, { color, columns }: { color: boolean; columns
   const whereRoom = Math.max(0, ...presence.map((one) => width(one.where)));
   for (const one of presence) {
     const head = `  ${one.online ? green("●") : red("○")} ${pad(one.name, nameRoom)}  `;
-    const limited = one.limited ? `  ${yellow(`用量到上限，${when(one.limited.until)} 自动恢复`)}` : "";
+    const fallback = one.fallback && state.agents.find((agent: any) => agent.id === one.fallback)?.name;
+    const handed = fallback ? `，活先交给 ${fallback}` : "";
+    const limited = one.limited ? `  ${yellow(`用量到上限，${when(one.limited.until)} 自动恢复${handed}`)}` : "";
     if (one.online) say(head + dim(one.where) + limited);
     else
       say(
@@ -302,6 +320,22 @@ export function render(state: any, { color, columns }: { color: boolean; columns
     const head = `  ${pad(line.name, ruleRoom)}  ${pad(line.every, everyRoom)}  下次 ${when(line.next)}`;
     const [where] = line.where ? wrap(`（在别处：${line.where}）`, room - width(head), 1) : [""];
     say(`  ${pad(line.name, ruleRoom)}  ${pad(line.every, everyRoom)}  ${dim("下次")} ${when(line.next)}${dim(where)}`);
+  }
+
+  const blocked = (state.blocked ?? []).slice(0, 5);
+  if (blocked.length) section(heading(`超过 ${blocked[0].blockedLimit} 层没有派发的事件`));
+  for (const event of blocked) {
+    const origin = event.originRun
+      ? `（第 ${event.originRun} 轮发出，第 ${event.hops} 层）`
+      : `（第 ${event.hops} 层）`;
+    const words = `${sourceName(event.source)} ${event.type} ${event.subject}${origin}`;
+    for (const line of wrap(`${words}${event.summary ? `：${event.summary}` : ""}`, room - 2, 2))
+      say(`  ${yellow(line)}`);
+    // No ready command: a rule takes an event by its source, whose key only that source holds, and a command line can't
+    // carry the event's detail. The owner sends it again from there, or looks at the round that sent it.
+    const from = event.originRun ? `；发出它的那一轮：agent-autoloop why ${event.originRun}` : "";
+    for (const line of wrap(`要续上，由「${sourceName(event.source)}」来源从 0 层重新发出它${from}`, room - 6))
+      say(dim(`      ${line}`));
   }
 
   const unrouted = state.unrouted.slice(0, 5);

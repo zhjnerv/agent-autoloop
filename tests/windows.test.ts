@@ -4,12 +4,25 @@
 // powershell.exe an Agent left in the turn's folder runs, outside its sandbox, in place of the system's; the npm.cmd and
 // npx.cmd that npm 10 and later write, which name their script through a variable, can't be run at all; a command line
 // longer than Windows starts fails with only "spawn ENAMETOOLONG", which doesn't say what is too long or what to do;
-// a running turn launches PowerShell just to check a child process the worker still holds; a desktop notice shown from a
-// process with no console puts a console window on the desktop.
+// checking a running turn repeatedly launches PowerShell, or stopping a recovered turn signals a reused PID; a desktop
+// notice shown from a process with no console puts a console window on the desktop; `add` refuses a Windows path,
+// taking the whole backslashed path for the plugin's name.
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,7 +45,7 @@ const hub = {
   started: async () => ({}),
   result: async (run: number, _token: string, value: unknown) => {
     results.set(run, value);
-    return {};
+    return { rejected: [] };
   },
 };
 const worker = () => createWorker({ name: "windows", hub: hub as any, wait: 0 });
@@ -55,6 +68,143 @@ async function until(done: () => boolean, tick: () => Promise<unknown> = async (
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.ok(done(), "Windows process did not reach the expected state");
+}
+
+function supervisorArgs(command: string) {
+  return [
+    "--disable-warning=ExperimentalWarning",
+    join(import.meta.dirname, "../worker/run.ts"),
+    "--supervise",
+    command,
+    "agent-autoloop-run:test",
+  ];
+}
+
+function runSupervisor(folder: string, command: string, env: NodeJS.ProcessEnv) {
+  const out = join(folder, "stdout.log");
+  const err = join(folder, "stderr.log");
+  const stdout = openSync(out, "w");
+  const stderr = openSync(err, "w");
+  try {
+    const result = spawnSync(process.execPath, supervisorArgs(command), {
+      env,
+      stdio: ["ignore", stdout, stderr],
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, readFileSync(err, "utf8"));
+    return { stdout: readFileSync(out, "utf8").trim(), stderr: readFileSync(err, "utf8").trim() };
+  } finally {
+    closeSync(stdout);
+    closeSync(stderr);
+  }
+}
+
+test(
+  "Windows reuses a compiled job helper and closes the whole process tree when its supervisor is killed",
+  { skip: !windows },
+  async () => {
+    const folder = mkdtempSync(join(scratch, "cached job-"));
+    const local = join(folder, "local");
+    const cache = join(local, "agent-autoloop");
+    const env = {
+      ...process.env,
+      LOCALAPPDATA: local,
+      AGENT_AUTOLOOP_CSC: undefined,
+      AGENT_AUTOLOOP_NODE: process.execPath,
+    };
+    const command = join(folder, "命令 ' & %.json");
+    const exit = join(folder, "turn.exit");
+    writeFileSync(
+      command,
+      JSON.stringify({
+        argv: [process.execPath, "-e", 'console.log("out"); console.error("err"); process.exitCode = 7;'],
+        cwd: folder,
+        exit,
+      }),
+    );
+    assert.deepEqual(runSupervisor(folder, command, env), { stdout: "out", stderr: "err" });
+    assert.equal(readFileSync(exit, "utf8"), "7");
+    const executables = readdirSync(cache);
+    assert.equal(executables.length, 1);
+    const [executable] = executables;
+    assert.match(executable, /^turn-job-[a-f0-9]{64}\.exe$/u);
+
+    const pids = join(folder, "tree.json");
+    const agent = join(folder, "agent.mjs");
+    writeFileSync(
+      agent,
+      `
+import { spawn } from 'node:child_process';
+import { renameSync, writeFileSync } from 'node:fs';
+const pids = ${JSON.stringify(pids)};
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+writeFileSync(pids + '.tmp', JSON.stringify([process.ppid, process.pid, child.pid]));
+renameSync(pids + '.tmp', pids);
+setTimeout(() => {}, 30000);`,
+    );
+    writeFileSync(command, JSON.stringify({ argv: [process.execPath, agent], cwd: folder, exit }));
+    const supervisor = spawn(process.execPath, supervisorArgs(command), {
+      env: { ...env, AGENT_AUTOLOOP_CSC: join(folder, "missing-csc.exe") },
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const stopped = once(supervisor, "exit");
+    try {
+      await until(() => existsSync(pids) || supervisor.exitCode !== null);
+      const tree: number[] = JSON.parse(readFileSync(pids, "utf8"));
+      assert.equal(tree.length, 3);
+      const helper = powershell(
+        `Get-Process -Name ${psQuote(executable.slice(0, -4))} | ` +
+          `Where-Object Path -eq ${psQuote(join(cache, executable))} | Select-Object -ExpandProperty Id`,
+      );
+      assert.match(helper, /^\d+$/u);
+      const members = [Number(helper), ...tree];
+      for (const pid of members) process.kill(pid, 0);
+
+      assert.ok(supervisor.kill("SIGKILL"));
+      await stopped;
+      await until(() =>
+        members.every((pid) => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (error) {
+            assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+            return true;
+          }
+        }),
+      );
+      assert.deepEqual(readdirSync(cache), executables);
+    } finally {
+      supervisor.kill("SIGKILL");
+      await stopped;
+    }
+  },
+);
+
+for (const [reason, compiler] of [
+  ["is missing", "missing-csc.exe"],
+  ["fails to compile", process.execPath],
+]) {
+  test(`Windows falls back to PowerShell when csc ${reason}`, { skip: !windows }, () => {
+    const folder = mkdtempSync(join(scratch, "fallback-"));
+    const command = join(folder, "fallback.json");
+    const exit = join(folder, "fallback.exit");
+    writeFileSync(command, JSON.stringify({ argv: [process.execPath, "-p", "'fallback'"], cwd: folder, exit }));
+    const result = runSupervisor(folder, command, {
+      ...process.env,
+      LOCALAPPDATA: folder,
+      AGENT_AUTOLOOP_CSC: compiler === process.execPath ? compiler : join(folder, compiler),
+      AGENT_AUTOLOOP_NODE: process.execPath,
+    });
+    assert.deepEqual(result, { stdout: "fallback", stderr: "" });
+    assert.equal(readFileSync(exit, "utf8"), "0");
+    const cache = join(folder, "agent-autoloop");
+    if (existsSync(cache)) assert.deepEqual(readdirSync(cache), []);
+  });
 }
 
 test(
@@ -153,6 +303,108 @@ setTimeout(() => {}, 30_000);`,
   }
   assert.equal(results.get(run).outcome, "cancelled");
 });
+
+function saveRecoveredTurn(run: number) {
+  const spec = job(run, [process.execPath, "-e", ""]);
+  const dir = join(process.env.AGENT_AUTOLOOP_HOME!, "worker", "runs", `${run}-1`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "entry.json"),
+    JSON.stringify({
+      run,
+      token: spec.token,
+      attempt: spec.attempt,
+      session: spec.session,
+      job: spec,
+      dir,
+      turn: 1,
+      pid: process.pid,
+      launchedAt: 100_000,
+    }),
+  );
+  return `node run.ts --supervise command.json agent-autoloop-run:${run}:1:1`;
+}
+
+test("Windows reports a recovered PID gone without querying its command line", { skip: !windows }, async (t) => {
+  const run = 41;
+  saveRecoveredTurn(run);
+  const probe = t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error("process is gone"), { code: "ESRCH" });
+  });
+  const inspectProcess = t.mock.fn(async () => "");
+  const resumed = createWorker({ name: "windows", hub, now: () => 100_000, inspectProcess });
+  await resumed.tick();
+  assert.deepEqual(
+    probe.mock.calls.map(({ arguments: args }) => args),
+    [[process.pid, 0]],
+  );
+  assert.equal(inspectProcess.mock.callCount(), 0);
+  assert.ok(results.has(run));
+});
+
+test("Windows rechecks a recovered PID's identity after 30 seconds", { skip: !windows }, async (t) => {
+  const run = 42;
+  const command = saveRecoveredTurn(run);
+  t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error("access denied"), { code: "EPERM" });
+  });
+  let moment = 100_000;
+  let currentCommand = command;
+  const inspectProcess = t.mock.fn(async () => currentCommand);
+  const resumed = createWorker({ name: "windows", hub, now: () => moment, inspectProcess });
+  await resumed.tick();
+  assert.equal(inspectProcess.mock.callCount(), 1);
+  moment += 29_999;
+  currentCommand = command + "0"; // The marker of a different turn starts with the same text.
+  await resumed.tick();
+  assert.equal(inspectProcess.mock.callCount(), 1);
+  assert.ok(!results.has(run));
+  moment++;
+  await resumed.tick();
+  assert.equal(inspectProcess.mock.callCount(), 2);
+  assert.ok(results.has(run));
+});
+
+for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+  test(`Windows revalidates a recovered PID before ${signal}`, { skip: !windows }, async (t) => {
+    const run = signal === "SIGTERM" ? 43 : 44;
+    const command = saveRecoveredTurn(run);
+    const kill = t.mock.method(process, "kill", () => true);
+    let moment = 100_000;
+    let currentCommand = command;
+    const inspectProcess = t.mock.fn(async () => currentCommand);
+    const resumed = createWorker({ name: "windows", hub, now: () => moment, inspectProcess });
+    const signals = () => kill.mock.calls.map(({ arguments: [, name] }) => name).filter((name) => name !== 0);
+    await resumed.tick();
+    assert.equal(inspectProcess.mock.callCount(), 1);
+    cancel = [run];
+    try {
+      if (signal === "SIGTERM") currentCommand = "node unrelated.js";
+      await resumed.tick();
+      assert.equal(inspectProcess.mock.callCount(), 2);
+      assert.deepEqual(signals(), signal === "SIGTERM" ? [] : ["SIGTERM"]);
+    } finally {
+      cancel = [];
+    }
+    if (signal === "SIGKILL") {
+      moment += 1;
+      await resumed.tick();
+      assert.equal(inspectProcess.mock.callCount(), 2, "still within the stop grace period");
+      moment += 10_000;
+      await resumed.tick();
+      assert.equal(inspectProcess.mock.callCount(), 3);
+      assert.deepEqual(signals(), ["SIGTERM", "SIGKILL"]);
+      currentCommand = "node unrelated.js";
+      await resumed.tick();
+      assert.equal(inspectProcess.mock.callCount(), 4);
+      assert.deepEqual(signals(), ["SIGTERM", "SIGKILL"]);
+      assert.equal(results.get(run).outcome, "cancelled");
+    } else {
+      await resumed.tick();
+      assert.equal(results.get(run).outcome, "cancelled");
+    }
+  });
+}
 
 test("an npm command shim preserves a multiline prompt on Windows", { skip: !windows }, async () => {
   const agent = join(scratch, "npm-agent.cjs");
@@ -355,7 +607,7 @@ test("Windows keeps a turn after the worker process exits", { skip: !windows }, 
     const { createWorker } = await import(${JSON.stringify(module)});
     const worker = createWorker({ name: 'child', hub: {
       work: async () => ({job: ${JSON.stringify(input)}, cancel: []}),
-      started: async () => ({}), result: async () => ({})
+      started: async () => ({}), result: async () => ({ rejected: [] })
     }});
     await worker.tick();
     process.exit(0);
@@ -382,6 +634,34 @@ test("Windows init prints a working native command", { skip: !windows }, () => {
   assert.equal(initialized.status, 0, initialized.stderr);
   assert.ok(existsSync(join(home, "config.json")));
   assert.match(initialized.stdout, /先运行/);
+});
+
+test("Windows add installs a plugin from a local repository path", { skip: !windows }, () => {
+  const repository = join(scratch, "repos", "hello-channel");
+  mkdirSync(repository, { recursive: true });
+  writeFileSync(join(repository, "channel.ts"), "export default async () => {};\n");
+  for (const args of [
+    ["init", "-q"],
+    ["add", "."],
+    ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "first"],
+  ]) {
+    const done = spawnSync("git", args, { cwd: repository, encoding: "utf8" });
+    assert.equal(done.status, 0, done.stderr);
+  }
+  const cli = join(import.meta.dirname, "../bin/agent-autoloop.ts");
+  // The path as Windows writes it, and as a shell completes a folder: with a trailing backslash.
+  for (const [where, address] of [
+    ["plain", repository],
+    ["trailing", `${repository}\\`],
+  ]) {
+    const home = join(scratch, `add ${where}`);
+    const added = spawnSync(process.execPath, [cli, "add", address], {
+      env: { ...process.env, AGENT_AUTOLOOP_HOME: home },
+      encoding: "utf8",
+    });
+    assert.equal(added.status, 0, added.stderr);
+    assert.ok(existsSync(join(home, "plugins", "hello-channel", "channel.ts")), `${address} 没装到 hello-channel`);
+  }
 });
 
 // Agent discovery builds a command before any turn, so it has no context file to share with the Codex sandbox.
@@ -422,7 +702,7 @@ test("Windows init keeps its keys private even inside a shared directory", { ski
 test("Windows notification text remains data in PowerShell", { skip: !windows }, async () => {
   const { notifyCommand } = await import("../plugins/desktop/channel.ts");
   const title = "中文 '; throw 'injected' & <tag> %PATH%\nsecond line";
-  const [program, args] = notifyCommand(title, "win32");
+  const [program, args] = notifyCommand(title, "ask", "win32");
   assert.equal(program, POWERSHELL);
   const script = Buffer.from(args.at(-1)!, "base64")
     .toString("utf16le")

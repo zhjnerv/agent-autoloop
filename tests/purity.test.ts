@@ -12,7 +12,7 @@ const kernel = readdirSync(join(root, "kernel"))
   .map((f) => [f, readFileSync(join(root, "kernel", f), "utf8")] as const);
 
 const VENDORS =
-  /claude|anthropic|codex|openai|deepseek|gemini|cursor|hermes|openclaw|feishu|lark|dingtalk|telegram|slack|github|gitlab|\bacp\b|\bdsh\b|\bzcode\b/i;
+  /claude|anthropic|codex|openai|deepseek|gemini|cursor|hermes|openclaw|feishu|lark|dingtalk|wecom|telegram|slack|discord|github|gitlab|agentica|opencode|codebuddy|workbuddy|antigravity|\bacp\b|\bdsh\b|\bzcode\b/i;
 
 /** A comment may say where a limit came from. */
 function namesNoProduct(file: string, text: string) {
@@ -76,7 +76,7 @@ test("only evolve writes projections and only commit appends the log", () => {
     .filter((name) => existsSync(join(root, name)))
     .flatMap((name) =>
       readdirSync(join(root, name), { recursive: true })
-        .map(String)
+        .map((entry) => String(entry).replaceAll("\\", "/"))
         .filter((name) => name.endsWith(".ts"))
         .map((file) => `${name}/${file}`),
     );
@@ -88,4 +88,45 @@ test("only evolve writes projections and only commit appends the log", () => {
   }
   const store = readFileSync(join(root, "kernel/store.ts"), "utf8");
   assert.ok(!/INSERT INTO facts/.test(store.slice(0, store.indexOf("export function commit("))));
+});
+
+test("runtime code imports only Node built-ins and local files", () => {
+  const runtimeDirs = ["bin", "cli", "host", "kernel", "plugins", "protocol", "worker"];
+  const importRe =
+    /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[^"';]*?\s+from\s+)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
+  for (const dir of runtimeDirs) {
+    for (const entry of readdirSync(join(root, dir), { recursive: true })) {
+      const rel = String(entry).replaceAll("\\", "/");
+      if (!rel.endsWith(".ts")) continue;
+      const text = readFileSync(join(root, dir, rel), "utf8");
+      for (const match of text.matchAll(importRe)) {
+        const spec = match[1] ?? match[2];
+        assert.ok(
+          spec.startsWith("node:") || spec.startsWith("./") || spec.startsWith("../"),
+          `${dir}/${rel} imports external package ${spec}`,
+        );
+      }
+    }
+  }
+});
+
+test("host/http.ts only adapts Node HTTP to Web Request without touching kernel or SQLite", () => {
+  const text = readFileSync(join(root, "host", "http.ts"), "utf8");
+  assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*["'][^"']*kernel\//);
+  assert.doesNotMatch(text, /node:sqlite/);
+  assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*["']\.\/(?:runtime|files|state)\.ts["']/);
+});
+
+test("upgrades rebuild projections from the fact log instead of adding schema migrations", () => {
+  assert.ok(!existsSync(join(root, "migrations")), "migrations/ directory must not exist");
+  for (const dir of ["kernel", "host", "protocol", "worker", "cli", "plugins"]) {
+    for (const entry of readdirSync(join(root, dir), { recursive: true })) {
+      const rel = String(entry).replaceAll("\\", "/");
+      if (!rel.endsWith(".ts")) continue;
+      const text = readFileSync(join(root, dir, rel), "utf8");
+      assert.doesNotMatch(text, /\bPRAGMA\s+user_version\b|\bschema_migrations\b/i, `${dir}/${rel}`);
+    }
+  }
+  const state = readFileSync(join(root, "host", "state.ts"), "utf8");
+  assert.match(state, /DROP VIEW IF EXISTS/, "host/state.ts must rebuild read views on every start");
 });

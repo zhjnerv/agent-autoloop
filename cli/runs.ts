@@ -1,5 +1,5 @@
 // `agent-autoloop runs`: the finished runs before the few `status` shows, so `why` can be given a number. It pages through
-// /v1/state on older hubs; newer ones can return one rule's finished runs in one request.
+// /v1/state on older hubs; newer ones return finished runs directly, optionally filtered to one rule.
 import { HubError, type Hub } from "../protocol/client.ts";
 import { finished, runRows, shellWord } from "./status.ts";
 
@@ -33,13 +33,13 @@ export async function findRuns(
 }
 
 export async function readRuns(owner: Pick<Hub, "state" | "ruleRuns">, rule?: string, before?: number) {
-  if (rule) {
-    try {
-      const page = await owner.ruleRuns(rule, before);
-      return { state: page, runs: page.runs, more: page.nextBefore };
-    } catch (error) {
-      if (!(error instanceof HubError && error.status === 404)) throw error;
-    }
+  try {
+    const page = await owner.ruleRuns(rule, before);
+    return { state: page, runs: page.runs, more: page.nextBefore };
+  } catch (error) {
+    const unsupported =
+      error instanceof HubError && (error.status === 404 || (rule === undefined && error.status === 400));
+    if (!unsupported) throw error;
   }
   return findRuns(owner.state, { rule, before });
 }
