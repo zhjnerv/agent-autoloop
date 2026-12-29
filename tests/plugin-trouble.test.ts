@@ -5,7 +5,8 @@
 // another process makes a tick throw from a timer and ends the process, the rules change that tick brought is lost, the retry
 // is lost to whatever comes along before it, or rules written wrong in that time are never told; a rules file read while it is
 // being written (emptied, then filled) is told as written wrong, a card for nothing; a worker that stops isn't
-// started again; losing the place the log goes makes the error about it go round for ever, with the hub no longer answering.
+// started again; losing the place the log goes makes the error about it go round for ever, with the hub no longer answering;
+// the test holding the database fails its own setup at once when the hub happens to be writing.
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
@@ -268,6 +269,8 @@ async function heldWhileRulesChange(
   const up = it.up();
   await until(() => answers(it.port), "中台应答");
   const db = new DatabaseSync(join(it.home, "hub.db"));
+  // The hub writes on its own clock; wait for its short writes instead of failing this setup on the first busy moment.
+  db.exec("PRAGMA busy_timeout=5000;");
   db.exec("BEGIN IMMEDIATE");
   // Moved into place, so the watcher sees one change and no second tick is waiting on the lock when it's let go.
   const file = join(it.home, "rules.json");

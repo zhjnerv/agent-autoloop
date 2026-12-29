@@ -35,6 +35,7 @@ import {
   type Later,
   type Rejected,
   type Result,
+  zonedTime,
 } from "../protocol/validate.ts";
 
 export type Input = { type: string; args: any[] };
@@ -468,14 +469,12 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   const rule = ruleNamed(draft, run.rule);
   // A limit says nothing about the work: a fallback that's free takes it at once. It still counts: the next go's number is
   // the count, and a worker given a number it has run before reads that go's exit and output as the new one's.
-  const handedOn = !!limitedUntil && !!rule && (takerFor(draft, rule, run) ?? run.agent) !== run.agent;
+  const taker = rule ? takerFor(draft, rule, run) : null;
+  const handedOn = !!limitedUntil && !!taker && taker !== run.agent && !limitOf(draft.view, taker, draft.now);
   const attempts = run.attempts + 1;
   // With every agent in line held, the first one back takes it.
   const holds = rule ? lineupOf(draft.rules, rule.to).map((agent) => limitOf(draft.view, agent, draft.now)) : [];
   const back = limitedUntil && holds.every(Boolean) ? Math.min(...holds.map((hold) => Date.parse(hold!.until))) : 0;
-  const notBefore = handedOn
-    ? draft.now
-    : Math.max(draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE), back || limitedUntil);
   const unclaimed = nulls("claim", "claimed_at", "seen_at", "cancel_at");
   const rejected: Rejected[] = [];
   for (const what of ["ask", "resolve", "later", "events"] as const) {
@@ -496,12 +495,32 @@ function retryLater(draft: Draft, run: Row, result: Result) {
     stopRun(draft, run, "stopped", summary, words);
     return rejected;
   }
-  const parked = limitedUntil && !handedOn ? { parked: 1 } : run.parked ? { parked: null } : {};
-  put(draft, "runs", id, { state: "queued", not_before: iso(notBefore), ...parked, ...failure });
-  const waiting = rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" });
+  const waiting = rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" }).filter(
+    (other) => other.id !== id,
+  );
+  // A manual round queued while this one ran is the owner asking now: merge its event and keep its immediate start.
+  const manual = waiting.some((other) => other.manual);
+  const notBefore =
+    manual || handedOn
+      ? draft.now
+      : Math.max(draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE), back || limitedUntil);
+  const parked = manual
+    ? { parked: null }
+    : limitedUntil && !handedOn
+      ? { parked: 1 }
+      : run.parked
+        ? { parked: null }
+        : {};
+  put(draft, "runs", id, {
+    state: "queued",
+    not_before: iso(notBefore),
+    ...(manual && { manual: 1 }),
+    ...parked,
+    ...failure,
+  });
   // As kept by finish: the session can come in only with the result, after the row given here was read.
   const own = draft.view.get("runs", id)!.session;
-  for (const other of waiting.filter((other) => other.id !== id)) {
+  for (const other of waiting) {
     for (const link of rows(draft.view, "run_events", { run_id: other.id })) {
       put(draft, "run_events", `${id}:${link.event_id}`, { run_id: id, event_id: link.event_id });
       set(draft, "run_events", `${other.id}:${link.event_id}`, null);
@@ -815,7 +834,7 @@ function pauseFields(draft: Draft, given: Row) {
   if (typeof reason !== "string" || [...reason].length > PAUSE_REASON) {
     throw new InputError(`暂停原因要是 ${PAUSE_REASON} 字以内的文字`);
   }
-  const ends = typeof until === "string" && /(Z|[+-]\d\d:\d\d)$/.test(until) ? Date.parse(until) : NaN;
+  const ends = zonedTime(until);
   if (until !== null && !(ends > draft.now)) throw new InputError("until 要是带时区、晚于现在的 ISO 时间");
   return { reason: reason.trim(), until: until === null ? null : iso(ends) };
 }
@@ -950,7 +969,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       put(draft, "deliveries", `${card_id}:${channel}`, { given_up: 0, ...NOT_TRYING });
     }
     if (!givenUp.length) return told;
-    put(draft, "cards", told.card, { text, created_at: draft.at });
+    put(draft, "cards", told.card, { title, text, created_at: draft.at, closed_at: draft.at });
     return { ...told, duplicate: false };
   },
   heartbeat(draft, worker, running) {

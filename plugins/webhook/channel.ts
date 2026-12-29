@@ -50,7 +50,11 @@ export default async function webhook({ hub, options, log, signal }: ChannelCont
     if (!card) continue;
     // It can't change a message once sent: an update has nothing to do.
     if (card.ref) {
-      await hub.delivered(card.id, card.version, card.ref);
+      try {
+        await hub.delivered(card.id, card.version, card.ref);
+      } catch (error) {
+        log(`card ${card.id} update not reported: ${error}`);
+      }
       continue;
     }
     try {
@@ -65,10 +69,15 @@ export default async function webhook({ hub, options, log, signal }: ChannelCont
         signal: AbortSignal.timeout(30_000),
       });
       await accepted(String(options.platform ?? ""), response);
-      await hub.delivered(card.id, card.version, `sent-${card.id}`);
     } catch (error) {
       log(`card ${card.id} not sent: ${error}`);
       await hub.failed(card.id, card.version, String(error)).catch(() => {});
+      continue;
+    }
+    try {
+      await hub.delivered(card.id, card.version, `sent-${card.id}`);
+    } catch (error) {
+      log(`card ${card.id} sent, but the delivery receipt wasn't reported: ${error}`);
     }
   }
 }

@@ -7,12 +7,14 @@
 // given. A machine holding only the owner's key is offered the source's emit and tell, and asking for one is taken as
 // the owner's key or ends the server instead of being refused. An answer carrying both a choice and a text of its own,
 // or neither of them, is passed on for the hub to make sense of. A typo in an answer field reaches the hub and the
-// client sees success even though its typed answer was lost.
+// client sees success even though its typed answer was lost; so does a field named like something every object
+// inherits, such as toString or __proto__.
 // Machine-readable hub results are missing from structuredContent or disagree with the JSON kept for text-only clients;
 // an array result is advertised as a 2025-11-25 structured object and strict clients reject it.
 // Cancelling a tool call leaves its HTTP request running or sends a late response; unknown, malformed or completed
 // cancellation notifications disturb other calls. Reusing an in-flight request id runs the same tool twice, sends two
-// answers, and leaves cancellation pointing at only the later call.
+// answers, and leaves cancellation pointing at only the later call. A request id outside JSON-RPC's scalar forms is echoed
+// into an invalid response, or a cancellation carrying an id is silently swallowed and leaves its client waiting.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -160,6 +162,22 @@ test("answer refuses an undeclared field before the call reaches the hub", async
       params: { name: "answer", arguments: { card: 3, choice: 1, txt: "我写的回答" } },
     });
     assert.equal((await mcp.answered(2)).error?.code, -32602);
+    mcp.send({
+      id: 20,
+      method: "tools/call",
+      params: { name: "answer", arguments: { card: 3, choice: 1, toString: "x" } },
+    });
+    assert.equal((await mcp.answered(20)).error?.code, -32602);
+    mcp.send({
+      id: 21,
+      method: "tools/call",
+      params: { name: "status", arguments: { constructor: "x" } },
+    });
+    assert.equal((await mcp.answered(21)).error?.code, -32602);
+    mcp.child.stdin.write(
+      '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"status","arguments":{"__proto__":"x"}}}\n',
+    );
+    assert.equal((await mcp.answered(22)).error?.code, -32602);
     assert.deepEqual(calls, []);
     mcp.send({ id: 3, method: "ping" });
     assert.deepEqual((await mcp.answered(3)).result, {});
@@ -365,6 +383,25 @@ test("a duplicate in-flight request id runs once, then can be reused after compl
     assert.equal(mcp.answers().filter((answer) => answer.id === 2)[1].result.structuredContent.call, 2);
   } finally {
     release();
+    await mcp.close();
+  }
+});
+
+test("request ids follow JSON-RPC scalar forms, and a cancellation request gets an answer", async () => {
+  const mcp = await connect((_req, res) => res.end("{}"));
+  try {
+    for (const id of [{}, [], true, 1.5, Number.MAX_SAFE_INTEGER + 1]) mcp.send({ id, method: "ping" });
+    mcp.send({ id: "string-id", method: "ping" });
+    mcp.send({ id: 9, method: "tools/call", params: { name: "status", arguments: {} } });
+    mcp.send({ id: 2, method: "notifications/cancelled", params: { requestId: 9 } });
+    mcp.send({ id: 3, method: "ping" });
+    await mcp.answered(3);
+    const answers = mcp.answers();
+    assert.equal(answers.filter((answer) => answer.id === null && answer.error?.code === -32600).length, 5);
+    assert.deepEqual(answers.find((answer) => answer.id === "string-id")?.result, {});
+    assert.equal(answers.find((answer) => answer.id === 2)?.error?.code, -32600);
+    assert.ok((await mcp.answered(9)).result, "a refused cancellation cancels nothing");
+  } finally {
     await mcp.close();
   }
 });

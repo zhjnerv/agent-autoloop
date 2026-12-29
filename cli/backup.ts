@@ -9,6 +9,7 @@ const DB = "hub.db";
 const KEY = "master.key";
 const FILES = [KEY, "config.json", "rules.json", "secrets.env"];
 const KEY_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+const RESTORE_LOCK = "restore.lock";
 
 /**
  * A copy as of one point, WAL and all, of a database that may be in use. It copies pages because VACUUM INTO rebuilds the
@@ -101,13 +102,23 @@ function inUse(database: string) {
   }
 }
 
-/** Puts a backup back in place, keeping what it replaced. */
-export async function restore(home: string, source: string) {
+/** Only one process may move a home's files. SQLite holds the lock, so the system lets go of it however that process ends. */
+export function restoreLock(home: string) {
+  const lock = new DatabaseSync(path.join(home, RESTORE_LOCK));
+  try {
+    lock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+  } catch (error) {
+    lock.close();
+    throw /locked/.test(String(error)) ? new Error("另一个恢复正在进行") : error;
+  }
+  // The file stays: removed, one restore could lock it while another locks its replacement.
+  return () => lock.close();
+}
+
+async function restoreUnlocked(home: string, source: string) {
   if (inUse(path.join(home, DB))) {
     throw new Error("中台还在跑：先停掉它（例如 agent-autoloop service remove，或手动停服务），再恢复");
   }
-  readableBackup(source);
-  privateDirectory(home);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const staged = path.join(home, `restore-new-${stamp}`);
   const safety = path.join(home, `restore-before-${stamp}`);
@@ -124,10 +135,17 @@ export async function restore(home: string, source: string) {
     rmSync(staged, { recursive: true, force: true });
     throw error;
   }
-  // The WAL belongs to the file that's leaving: a stale one next to the restored database would be applied to it. A file the
-  // backup doesn't have stays as it is.
-  const replaced = [DB, `${DB}-wal`, `${DB}-shm`, ...FILES.filter((name) => existsSync(path.join(staged, name)))];
+  // The WAL and rollback journal belong to the file that's leaving: a stale one next to the restored database would be
+  // applied to it. A file the backup doesn't have stays as it is.
+  const replaced = [
+    DB,
+    `${DB}-journal`,
+    `${DB}-wal`,
+    `${DB}-shm`,
+    ...FILES.filter((name) => existsSync(path.join(staged, name))),
+  ];
   mkdirSync(safety, { mode: 0o700 });
+  const installed: string[] = [];
   try {
     for (const name of replaced) {
       const from = path.join(home, name);
@@ -135,19 +153,30 @@ export async function restore(home: string, source: string) {
     }
     for (const name of replaced) {
       const from = path.join(staged, name);
-      if (existsSync(from)) renameSync(from, path.join(home, name));
+      if (!existsSync(from)) continue;
+      renameSync(from, path.join(home, name));
+      installed.push(name);
     }
   } catch (error) {
-    // Half a restore is worse than none: everything goes back as it was, the WAL with its database. This covers the moves
-    // out of the home too, which used to sit outside the rollback.
-    for (const name of readdirSync(safety)) {
-      rmSync(path.join(home, name), { force: true });
-      renameSync(path.join(safety, name), path.join(home, name));
-    }
+    // A file just installed may have no counterpart in safety, especially in an empty home.
+    for (const name of installed) rmSync(path.join(home, name), { force: true });
+    for (const name of readdirSync(safety)) renameSync(path.join(safety, name), path.join(home, name));
     rmSync(safety, { recursive: true, force: true });
     throw error;
   } finally {
     rmSync(staged, { recursive: true, force: true });
   }
   return { safety };
+}
+
+/** Puts a backup back in place, keeping what it replaced. */
+export async function restore(home: string, source: string) {
+  readableBackup(source);
+  privateDirectory(home);
+  const unlock = restoreLock(home);
+  try {
+    return await restoreUnlocked(home, source);
+  } finally {
+    unlock();
+  }
 }

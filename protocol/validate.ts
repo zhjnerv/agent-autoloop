@@ -102,14 +102,29 @@ const items = (value: unknown, limit: number): value is Item[] =>
 const listOf = (value: unknown, limit: number, valid: (item: Item) => boolean) =>
   items(value, limit) && (value === undefined || value.every(valid));
 
+/** A day the calendar has: Date.parse quietly reads February 30 as March 2. */
+function onCalendar(year: number, month: number, day: number) {
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysIn = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month >= 1 && month <= 12 && day >= 1 && day <= daysIn[month - 1];
+}
+
 export function dateTime(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const parts = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.exec(value);
   if (!parts || !Number.isFinite(Date.parse(value))) return false;
   const [year, month, day, hour, minute, second] = parts.slice(1).map(Number);
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const daysIn = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return month >= 1 && month <= 12 && day >= 1 && day <= daysIn[month - 1] && hour < 24 && minute < 60 && second < 60;
+  return onCalendar(year, month, day) && hour < 24 && minute < 60 && second < 60;
+}
+
+/**
+ * The moment a person names with its zone, in any form Date.parse reads (seconds may be left out), or NaN: also when the
+ * day it names isn't on the calendar, rather than a moment on another day.
+ */
+export function zonedTime(value: unknown): number {
+  if (typeof value !== "string" || !/(Z|[+-]\d\d:\d\d)$/.test(value)) return NaN;
+  const day = /^(\d{4})-(\d\d)-(\d\d)/.exec(value);
+  return day && !onCalendar(Number(day[1]), Number(day[2]), Number(day[3])) ? NaN : Date.parse(value);
 }
 
 const validAsk = (ask: Item) =>
@@ -153,7 +168,9 @@ const validLater = (later: Item) =>
 const validUsage = (usage: unknown) =>
   usage === undefined ||
   (isItem(usage) &&
-    Object.values(usage as Item).every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0));
+    Object.values(usage as Item).every(
+      (count) => typeof count === "number" && Number.isFinite(count) && count >= 0 && count <= Number.MAX_SAFE_INTEGER,
+    ));
 
 /** The most bytes the hub reads in one request: a whole result, receipt and all, has to fit. */
 export const MAX_BODY = 1024 * 1024;
@@ -189,7 +206,7 @@ export function parseResult(input: unknown): Result {
   if (result.limitedUntil !== undefined && (result.outcome !== "failed" || !dateTime(result.limitedUntil))) {
     throw new InputError("limitedUntil 只能跟 failed 一起交，要是带时区的 ISO 时间");
   }
-  if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
+  if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是安全范围内的有限非负数字");
   if (!listOf(result.ask, 5, validAsk)) {
     throw new InputError("ask 每一项要有 title、text 和 2 到 5 个 options，recommend 是其中一个的序号，最多 5 项");
   }

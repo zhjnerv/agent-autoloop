@@ -26,6 +26,8 @@ export function isGitHubHiccup(error: unknown): boolean {
 export type DeliveryOptions = {
   autoMerge?: boolean;
   toolkit?: string;
+  reviewByAgent?: boolean;
+  riskCommand?: string;
   reviewPolicy?: string;
   reviewStatus?: string;
   report?: DeliveryReport;
@@ -221,6 +223,8 @@ export function createIO(repo: string, folder: string, options: DeliveryOptions 
       statuses: (sha) => pages(repo, `commits/${sha}/statuses?per_page=100`, options.cacheDir),
       policy,
       reviewerId: () => (reviewer ??= Number(gh(["api", "user", "--jq", ".id"]))),
+      reviewByAgent: options.reviewByAgent,
+      riskCommand: options.riskCommand,
       verifyOnly,
       onReview: () => options.report?.("reviewing", pr.head.sha),
       repo,
@@ -236,6 +240,18 @@ export function createIO(repo: string, folder: string, options: DeliveryOptions 
     api,
     review,
     verifyReview,
+    async descriptionSince(number) {
+      const [owner, name] = repo.split("/");
+      const result = JSON.parse(
+        gh(["api", "graphql", "--input", "-"], {
+          query:
+            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){createdAt lastEditedAt}}}",
+          variables: { owner, name, number },
+        }),
+      );
+      const pr = result.data.repository.pullRequest;
+      return Date.parse(pr.lastEditedAt ?? pr.createdAt);
+    },
     cleanupReview: (number) => cleanupReviewSession(repo, number, sessionDir),
     reviewStatus: options.reviewStatus,
     report: options.report,

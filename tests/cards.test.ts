@@ -13,12 +13,14 @@
 // Words on an answer or a notice that aren't text crash instead of being refused; an answer to a card whose rule has gone
 // crashes or starts something; closing or reporting a failure on a card that isn't there, or wasn't handed over, crashes.
 // A stopped run's receipt takes effect, or the answer it carried shows as carried out. A failed run merged with what came
-// in meanwhile loses the session of the answer in it, or has it wiped by what had none. A run with events from two
-// sources is given, or closes, cards that have no source. A channel that takes a card and never reports gets it for ever.
+// in meanwhile loses the session of the answer in it, or has it wiped by what had none. A re-told notice keeps its old
+// title or closed time. A run with events from two sources is given, or closes, cards that have no source. A channel that
+// takes a card and never reports gets it for ever.
 // A card closed while its first message is on the way never gets that message updated.
 // After a rule moves to another group, its next run isn't given the cards its earlier runs left open (issue #362).
 // A channel whose program keeps coming but whose last card didn't get through looks fine in the state (issue #290).
 // An older failed delivery still looks like the latest failure after a newer card gets through.
+// A channel that gave up on its last card still looks like it is retrying in the state.
 // A rule that lists its channels has its cards, and the notices of its runs, sent to others as well; one that lists none
 // stops reaching every channel; a notice of nobody's rule reaches only some. With defaultChannels, a card that names no
 // channels of its own (a tell, the hub's own alert, a task elsewhere asking, a rule without a list) still reaches every
@@ -29,6 +31,7 @@
 // The answers material carries the chosen text, or a 0-based choice gets read as the first option (issue #197: an Agent
 // reported 绿色 as 蓝色). It doesn't carry the events the question was asked about, or after a second question only the
 // first answer, so a source can't tie what the answer led to back to the id it sent (issue #320).
+// state.recentCards keeps more than the newest 20 closed cards, or lets an open card into that finished list.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { at, setup } from "./helpers.ts";
@@ -572,6 +575,12 @@ test("a failed send is retried further and further apart, then given up within t
   assert.equal(nextCard("chat", at(56)), null);
   assert.equal(nextCard("chat", at(500)), null, "given up");
   assert.equal(one<{ given_up: number }>("SELECT given_up FROM deliveries WHERE channel = 'chat'")!.given_up, 1);
+  assert.deepEqual(stateOf(at(500)).channels.find((channel) => channel.id === "chat")!.lastFailure, {
+    card: id,
+    tries: 9,
+    error: "飞书挂了",
+    givenUp: true,
+  });
   // Past an hour a channel can no longer drop a repeat, so it stops; the channel that hasn't come still gets it.
   assert.equal(nextCard("plain", at(500))?.id, id);
   // A failure of an older version doesn't hold back the newer one.
@@ -852,14 +861,19 @@ test("what only needed saying is told once per key; given up, it can be told aga
   for (const minute of [0, 1, 3, 7, 15, 25, 35, 45, 55])
     failed("chat", first.card, nextCard("chat", at(minute))!.version, "挂了", at(minute));
   assert.equal(nextCard("chat", at(60)), null);
-  const again = tell("source:app:k", "应用", "周报（更新）", at(70));
+  const again = tell("source:app:k", "应用（更新）", "周报（更新）", at(70));
   assert.deepEqual(
     [again.card, again.duplicate],
     [first.card, false],
     "told again, it goes out at once with its new words",
   );
-  assert.equal(nextCard("chat", at(70))?.text, "周报（更新）");
-  assert.equal(nextCard("plain", at(70))?.text, "周报（更新）");
+  const chat = nextCard("chat", at(70))!;
+  assert.equal(chat.title, "应用（更新）");
+  assert.equal(chat.text, "周报（更新）");
+  assert.equal(chat.closedAt, new Date(at(70)).toISOString(), "it is closed again at the time it was told");
+  const plain = nextCard("plain", at(70))!;
+  assert.equal(plain.title, "应用（更新）");
+  assert.equal(plain.text, "周报（更新）");
 });
 
 test("what only needed saying goes stale: a channel coming back after a day doesn't get yesterday's", () => {
@@ -878,4 +892,19 @@ test("a card's link goes only to a channel that allows it, and opens only that c
   assert.equal(nextCard("chat", at(1))!.link, null, "a channel with buttons has no use for a link that answers");
   assert.equal(cardByToken(new URL(link).pathname.slice("/c/".length))!.id, id);
   assert.equal(cardByToken("made-up"), undefined);
+});
+
+test("state.recentCards keeps the newest 20 finished cards and leaves open cards out", () => {
+  clean();
+  const told: number[] = [];
+  for (let n = 0; n < 21; n++) told.push(tell(`source:app:recent-${n}`, "应用", `通知 ${n}`, at(n)).card);
+  const open = asked(99, at(30)).id;
+  const state = stateOf(at(40));
+  assert.equal(state.recentCards.length, 20);
+  assert.deepEqual(
+    state.recentCards.map((card: any) => card.id),
+    told.slice(1).reverse(),
+  );
+  assert.ok(state.cards.some((card: any) => card.id === open));
+  assert.ok(!state.recentCards.some((card: any) => card.id === open));
 });

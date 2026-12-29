@@ -89,22 +89,35 @@ export default async function desktop({ hub, log, signal }: ChannelContext) {
     if (!card) continue;
     // A notification is gone once shown: an update has nothing to do.
     if (card.ref) {
-      await hub.delivered(card.id, card.version, card.ref);
+      try {
+        await hub.delivered(card.id, card.version, card.ref);
+      } catch (error) {
+        log(`卡片 ${card.id} 的桌面通知更新没报回中台：${error}`);
+      }
       continue;
     }
     // A login task can start before the desktop does, so look again until it is there, but not after: on Windows looking
     // is a PowerShell run that holds up this process, which is the hub's.
     available ||= hasDesktop();
     if (!available) {
-      await hub.delivered(card.id, card.version, `skipped-${card.id}`);
+      try {
+        await hub.delivered(card.id, card.version, `skipped-${card.id}`);
+      } catch (error) {
+        log(`卡片 ${card.id} 跳过桌面通知的结果没报回中台：${error}`);
+      }
       continue;
     }
     try {
       await show(card.rule && card.rule !== card.title ? `${card.title}\n来源：${card.rule}` : card.title, card.kind);
-      await hub.delivered(card.id, card.version, `shown-${card.id}`);
     } catch (error) {
       log(`卡片 ${card.id} 的桌面通知没发出：${error}`);
       await hub.failed(card.id, card.version, String(error)).catch(() => {});
+      continue;
+    }
+    try {
+      await hub.delivered(card.id, card.version, `shown-${card.id}`);
+    } catch (error) {
+      log(`卡片 ${card.id} 已发出，但送达结果没报回中台：${error}`);
     }
   }
 }

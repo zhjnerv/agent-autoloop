@@ -2,7 +2,8 @@
 // broken install as fine. Failure cases: a machine that was never set up reports what is missing but ends 0; a hub that
 // refuses the connection is reported but ends 0; the status is set only once at the end, so the one path that returns
 // early loses it; a hub URL copied with a trailing slash makes the health check ask for `//healthz`, so a working remote
-// hub is reported as unreachable. These cases need no service manager, so they run on every platform.
+// hub is reported as unreachable; a channel whose last card wasn't delivered isn't reported, or whether it gave up
+// retrying isn't said. These cases need no service manager, so they run on every platform.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -84,4 +85,59 @@ test("doctor reaches a configured hub whose address ends in a slash", async (t) 
   const done = doctor({ AGENT_AUTOLOOP_HOME: configured });
   assert.match(done.stdout, /中台 .*healthy12345/);
   assert.doesNotMatch(done.stdout, /连不上中台/);
+});
+
+test("doctor reports a channel's last card that wasn't delivered and whether it gave up", async (t) => {
+  const state = {
+    agents: [],
+    channels: [
+      {
+        id: "chat",
+        name: "聊天",
+        online: true,
+        lastFailure: { card: 12, tries: 3, error: "session not ready", givenUp: true },
+      },
+      {
+        id: "plain",
+        name: "文字",
+        online: true,
+        lastFailure: { card: 9, tries: 1, error: "timeout", givenUp: false },
+      },
+    ],
+  };
+  const server = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { createServer } from "node:http";
+       const state = ${JSON.stringify(state)};
+       const server = createServer((request, response) => {
+         response.setHeader("content-type", "application/json");
+         if (request.url === "/healthz") return response.end(JSON.stringify({ ok: true, commit: "healthy123456" }));
+         if (request.url === "/v1/state") return response.end(JSON.stringify(state));
+         response.statusCode = 404;
+         response.end();
+       });
+       server.listen(0, "127.0.0.1", () => console.log(server.address().port));`,
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  t.after(async () => {
+    server.kill("SIGKILL");
+    if (server.exitCode === null) await once(server, "exit");
+  });
+  const [ready] = (await once(server.stdout, "data")) as [Buffer];
+  const configured = join(home, "last-failure");
+  mkdirSync(configured);
+  writeFileSync(
+    join(configured, "config.json"),
+    JSON.stringify({ url: `http://127.0.0.1:${ready.toString().trim()}`, owner: "owner-key" }),
+  );
+
+  const done = doctor({ AGENT_AUTOLOOP_HOME: configured });
+  assert.match(done.stdout, /聊天最近一张卡片（#12）没送到：session not ready（试了 3 次，已经不再重试）/);
+  const plain = done.stdout.split("\n").find((line) => line.includes("文字最近一张卡片"))!;
+  assert.match(plain, /文字最近一张卡片（#9）没送到：timeout（试了 1 次）/);
+  assert.doesNotMatch(plain, /不再重试/);
 });

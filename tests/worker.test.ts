@@ -15,7 +15,8 @@
 // Session-cumulative usage must become per-launch deltas, including after a worker restart.
 // A shell replacing itself with the final move must not lose its identity before the exit file is published.
 // A receipt too big for the hub to take is handed in and lost rather than rewritten.
-// A failed or timed-out repair, or one omitting the receipt, must preserve the business outcome; cancellation must reap a child
+// A failed or timed-out repair, or one omitting the receipt, must preserve the business outcome and report
+// a quota reset only if the job failed. Cancellation must reap a child
 // ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
 // A plugin that can't read what it printed, or gives back nothing, ends the worker, holds the run for ever, counts a run still
 // going as ended, or starts its prompt again in a new session, whether the run ended or vanished; or hands in a session made
@@ -40,6 +41,7 @@ mkdirSync(folder);
 process.env.AGENT_AUTOLOOP_SECRET_X = "must-not-leak";
 process.env.AGENT_AUTOLOOP_PUBLIC_URL = "https://hub.test";
 const { createWorker } = await import("../worker/worker.ts");
+const { parseResult } = await import("../protocol/validate.ts");
 const { HubError } = await import("../protocol/client.ts");
 const { saveUsage } = await import("../worker/usage.ts");
 
@@ -148,14 +150,26 @@ export default {
 
 let nextRun = 1;
 const job = (
-  over: { use?: string; command?: string[]; session?: string | null; timeout?: number; cwd?: string } = {},
+  over: {
+    use?: string;
+    command?: string[];
+    session?: string | null;
+    timeout?: number;
+    cwd?: string;
+    doneRequiresReceipt?: boolean;
+  } = {},
 ) => ({
   run: nextRun++,
   token: `token-${nextRun}`,
   attempt: 1,
   session: over.session ?? null,
   askFirst: ["删数据"],
-  rule: { name: "意见", cwd: over.cwd ?? folder, prompt: "按手册做。" },
+  rule: {
+    name: "意见",
+    cwd: over.cwd ?? folder,
+    prompt: "按手册做。",
+    ...(over.doneRequiresReceipt ? { doneRequiresReceipt: true } : {}),
+  },
   agent: {
     id: "a",
     name: "甲",
@@ -279,12 +293,13 @@ test("a bad exit code, or no last message, is a failure saying why", async () =>
   assert.equal(resultOf(hub, bad).outcome, "failed");
   assert.match(resultOf(hub, bad).error, /退出码 3：boom/);
   assert.deepEqual([resultOf(hub, silent).outcome, resultOf(hub, silent).error], ["failed", "没留下结果"]);
-  // A plugin's reason long enough to be cut, with a character across the cut: the hub stores half of one as a replacement.
+  // A plugin's reason long enough to be cut, its last character stored in two UTF-16 units: the hub stores half of one as a
+  // replacement.
   const long = job({ use: "scripted", command: [`printf '%s' '${"x".repeat(499)}😀tail' >&2; exit 1`] });
   hub.jobs.push(long);
   await until(w, () => hub.results.length === 3);
   assert.ok(resultOf(hub, long).error.isWellFormed(), "no half a character at the cut");
-  assert.equal(resultOf(hub, long).error, "x".repeat(499));
+  assert.equal(resultOf(hub, long).error, `${"x".repeat(499)}😀`);
 });
 
 test("a last message saying it couldn't, or that there was nothing to do, is what it says", async () => {
@@ -680,6 +695,125 @@ test("a receipt that stays unreadable is given up on: the run ends on its first 
   assert.match(plain.results[0].notice[0].title, /回执读不懂/);
 });
 
+test("a rule that requires a receipt sends a done-without-one back to be rewritten, and a miss is a failure", async () => {
+  const hub = fakeHub();
+  // Turn 1 does the work and ends on a plain line with no receipt; the repair turns also give none.
+  const noReceipt = said("needs-receipt-missing", `session=s-3\n设计基本清楚了，再确认几个细节：\n`);
+  const script = `echo x >> "${folder}/needs-receipt-tries.txt"; cat "${noReceipt}"`;
+  hub.jobs.push(job({ use: "scripted", command: [script], doneRequiresReceipt: true }));
+  const lines: string[] = [];
+  const w = worker(hub, { log: (line: string) => lines.push(line) });
+  await until(w, () => hub.results.length === 1);
+  assert.equal(
+    readFileSync(join(folder, "needs-receipt-tries.txt"), "utf8").trim().split("\n").length,
+    3,
+    "the first try and two repair asks",
+  );
+  assert.equal(hub.results[0].outcome, "failed", "a done with no receipt is not handed in as done");
+  assert.match(hub.results[0].error!, /没有附回执|没附回执|缺回执/);
+  assert.equal(hub.results[0].notice, undefined);
+  assert.ok(lines.some((line) => line.includes("stdout-1.log")));
+});
+
+test("a required receipt can be repaired without doing the work again or notifying anyone", async () => {
+  const hub = fakeHub();
+  const original = said("missing-once", "session=original\n已交付\n");
+  const repaired = said("confirmed", `session=original\n已交付\n${FENCE}agent-autoloop\n{"done":true}\n${FENCE}\n`);
+  const asked = join(folder, "required-prompt");
+  const script = `if [ -n "$1" ]; then echo "$2" > "${asked}"; cat "${repaired}"; else cat "${original}"; fi`;
+  hub.jobs.push(job({ use: "scripted", command: [script], doneRequiresReceipt: true }));
+  await until(worker(hub), () => hub.results.length === 1);
+  const prompt = readFileSync(asked, "utf8");
+  assert.match(prompt, /不要重做/);
+  assert.ok(prompt.includes('{"done":true}'));
+  const { run, token, ...result } = hub.results[0];
+  assert.deepEqual(parseResult(result), {
+    outcome: "done",
+    summary: "已交付",
+    session: "original",
+    usage: { input: 2, output: 2 },
+  });
+});
+
+test("a missing required receipt without a session fails without inventing one", async () => {
+  const hub = fakeHub();
+  const given = job({ doneRequiresReceipt: true });
+  given.rule.name = "长".repeat(220);
+  hub.jobs.push(given);
+  await until(worker(hub), () => hub.results.length === 1);
+  const { run, token, ...result } = hub.results[0];
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.session, undefined);
+  assert.equal(parseResult(result).notice, undefined);
+});
+
+for (const repair of [
+  "exit",
+  "empty",
+  "failed",
+  "timeout",
+  "invalid",
+  "empty-object",
+  "failed-invalid",
+  "nothing-empty",
+] as const) {
+  test(`a required receipt still missing after ${repair} cannot restore a premature done`, async () => {
+    const hub = fakeHub();
+    const first = said("premature", "session=original\n我准备动手了\n");
+    const block =
+      repair === "nothing-empty" || repair === "empty-object"
+        ? "{}"
+        : '{"notice":[{"title":"不应发送","text":"无效回执"}],"ask":[1]}';
+    const line =
+      repair === "failed-invalid" ? "没跑成：还没做完" : repair === "nothing-empty" ? "没事可做：不用了" : "准备工作";
+    const bad = said("bad-repair", `session=original\n${line}\n${FENCE}agent-autoloop\n${block}\n${FENCE}\n`);
+    const commands = {
+      exit: "echo 出错 >&2; exit 1",
+      empty: "true",
+      failed: "echo 没跑成：还没做完",
+      timeout: "sleep 30",
+      invalid: `cat "${bad}"`,
+      "empty-object": `cat "${bad}"`,
+      "failed-invalid": `cat "${bad}"`,
+      "nothing-empty": `cat "${bad}"`,
+    };
+    const script = `if [ -n "$1" ]; then ${commands[repair]}; else cat "${first}"; fi`;
+    hub.jobs.push(job({ use: "scripted", command: [script], timeout: 1, doneRequiresReceipt: true }));
+    let clock = Date.now();
+    const w = worker(hub, { now: () => clock });
+    if (repair === "timeout") {
+      await until(w, async () => (await w.entries()).some((e) => e.repairs > 0));
+      clock += 61_000;
+    }
+    await until(
+      w,
+      () => hub.results.length === 1,
+      () => (clock += 1000),
+    );
+    const { run, token, ...result } = hub.results[0];
+    assert.equal(parseResult(result).outcome, "failed");
+    assert.equal(result.session, "original");
+    assert.equal(result.notice, undefined);
+    assert.match(result.error, /回执/);
+    assert.equal(result.ask, undefined);
+    if (repair.startsWith("failed")) {
+      assert.match(result.error, /还没做完/);
+      assert.equal(result.usage.input, 2);
+    }
+  });
+}
+
+test("a rule that doesn't require a receipt still ends a plain done line as done", async () => {
+  const hub = fakeHub();
+  const plain = said("no-receipt-needed", `session=s-4\n修好了首页的数字\n`);
+  hub.jobs.push(job({ use: "scripted", command: [`cat "${plain}"`] }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "修好了首页的数字");
+  assert.equal(hub.results[0].notice, undefined, "nothing is asked of a rule that didn't require a receipt");
+});
+
 test("a session that can't be gone on in starts a new one, once", async () => {
   const hub = fakeHub();
   const script = `if [ -n "$1" ]; then echo "active writer" >&2; exit 1; fi; printf 'session=new\\n开了新会话也做完了\\n'`;
@@ -701,6 +835,41 @@ test("a session that can't be gone on in starts a new one, once", async () => {
     failing.starts.every(({ session }) => session === "old"),
     "nothing made up here is handed in as started",
   );
+});
+
+test("a quota-limited receipt repair reports the reset only with a failed business result", async () => {
+  const resets = "2026-11-06T05:50:00.000Z";
+  for (const [original, limitedUntil, outcome, expected, required] of [
+    ["我准备动手了", resets, "failed", resets, true],
+    ["已完成", resets, "done", undefined],
+    ["没事可做：已处理", resets, "nothing", undefined],
+    ["没跑成：连接断了", "1:50pm", "failed", undefined],
+    ["没跑成：连接断了", resets, "failed", resets],
+  ] as const) {
+    const hub = fakeHub();
+    const given = job({ use: "naive", doneRequiresReceipt: required });
+    const { run, attempt, token } = given;
+    const dir = join(home, "worker", "runs", `${run}-${attempt}`);
+    mkdirSync(dir, { recursive: true });
+    const session = "original";
+    const entry = { run, attempt, token, job: given, turn: 2, repairs: 1, session, resume: session };
+    writeFileSync(join(dir, "entry.json"), JSON.stringify(entry));
+    const text = required ? original : `${original}\n${FENCE}agent-autoloop\n{ bad\n${FENCE}\n`;
+    writeFileSync(join(dir, "stdout-1.log"), JSON.stringify({ session, text }));
+    writeFileSync(join(dir, "stdout-2.log"), JSON.stringify({ error: "hit your limit", limitedUntil }));
+    writeFileSync(join(dir, "exit-2"), "0");
+    const w = worker(hub);
+    await w.tick();
+    await w.tidy();
+    const result = resultOf(hub, given);
+    assert.equal(result.outcome, outcome);
+    if (outcome === "failed" && !required) assert.equal(result.error, "连接断了");
+    if (required) {
+      assert.equal(result.notice, undefined);
+      assert.match(result.error, /hit your limit/);
+    } else assert.match(result.notice[0].text, /hit your limit/);
+    assert.equal(result.limitedUntil, expected);
+  }
 });
 
 test("an agent out of quota says until when, and no new session is started for it", async () => {
@@ -1185,5 +1354,59 @@ for (const [what, script, why] of [
     assert.match(hub.results[0].error, why);
     assert.equal(hub.results[0].session, "agent-session");
     assert.equal(groupGoing(pid), false, "and nothing of it is left");
+  });
+}
+
+for (const use of ["codex", "claude"]) {
+  test(`${use}: a required receipt repair must exit cleanly even after a success message`, async () => {
+    const session = "repair-session";
+    const output = (text: string) =>
+      use === "claude"
+        ? JSON.stringify({ type: "result", subtype: "success", session_id: session, result: text })
+        : [
+            { type: "thread.started", thread_id: session },
+            { type: "item.completed", item: { type: "agent_message", text } },
+            { type: "turn.completed" },
+          ]
+            .map((event) => JSON.stringify(event))
+            .join("\n");
+    const later = [{ key: "verify", cancel: true }];
+    const repaired = `已核对\n${FENCE}agent-autoloop\n${JSON.stringify({ later })}\n${FENCE}`;
+    for (const [required, code, stopped, expected] of [
+      [true, 7, false, "failed"],
+      [true, null, false, "failed"],
+      [true, 0, false, "done"],
+      [true, 143, true, "done"],
+      [false, 7, false, "done"],
+    ] as const) {
+      const hub = fakeHub();
+      const given = job({ use, doneRequiresReceipt: required });
+      const { run, attempt, token } = given;
+      const dir = join(home, "worker", "runs", `${run}-${attempt}`);
+      mkdirSync(dir, { recursive: true });
+      const entry = {
+        run,
+        attempt,
+        token,
+        job: given,
+        turn: 2,
+        repairs: 1,
+        session,
+        resume: session,
+        ...(stopped && { stopping: Date.now(), why: "finished" }),
+      };
+      writeFileSync(join(dir, "entry.json"), JSON.stringify(entry));
+      const original = required ? "正在核对" : `已核对\n${FENCE}agent-autoloop\n{ bad\n${FENCE}`;
+      writeFileSync(join(dir, "stdout-1.log"), output(original));
+      writeFileSync(join(dir, "stdout-2.log"), output(repaired));
+      if (code !== null) writeFileSync(join(dir, "exit-2"), String(code));
+      const w = worker(hub);
+      await w.tick();
+      await w.tidy();
+      const result = resultOf(hub, given);
+      assert.equal(result.outcome, expected);
+      assert.equal(result.session, session);
+      assert.deepEqual(result.later, expected === "failed" ? undefined : later);
+    }
   });
 }

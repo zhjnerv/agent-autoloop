@@ -6,13 +6,13 @@ const ROUND = /^第 (\d+) 轮(复核)?（([^）\n]+)，([a-z]+(?: \+ [a-z]+)*)�
 const ITEM = /^(\d+)\. /;
 const isRoundLine = (line: string) => /^第 \d+ 轮(?:复核)?（/.test(line);
 const isLowHeader = (line: string) => /^(?:低风险|建议)（/.test(line);
-/** How a 处理 reply opens when the code stays as it is. 接受 opens 接受风险 and 接受建议 alike: it keeps the code unless it says the code was fixed. */
-const KEPT_HANDLING =
-  /^(?:不改|不修改|不采纳|保留|误报|不成立|不适用|无需|维持|设计如此|有意|不做|暂不|已知|代码不改|说明不改|按既有|按现有)/;
-/** 已修、已改、已补、修好: a reply saying the code was fixed. */
-const FIX_CLAIM = /已(?:经)?(?:修|改|补)|修好|改好/;
-const keptHandling = (reply: string) =>
-  KEPT_HANDLING.test(reply) || (reply.startsWith("接受") && !FIX_CLAIM.test(reply));
+const CHOICES = "已修改 / 不采纳 / 误报";
+function decision(reply: string, structured: boolean) {
+  const choice = /^(已修改|不采纳|误报)[\s，,:：]+(?=[^\s，,:：/])[\s\S]*[\p{L}\p{N}]/u.exec(reply)?.[1];
+  if (choice || !reply || structured) return choice;
+  // Preserve prior signed rounds. Ambiguous legacy replies still require a pushed fix.
+  return /^不改(?:[，,:：]|\s)/.test(reply) ? "不采纳" : "已修改";
+}
 
 function section(body: string) {
   return /^## Codex 审查[ \t]*(?:\n|$(?![\s\S]))([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(body);
@@ -51,10 +51,12 @@ export function ledger(description: string | null | undefined) {
   const match = section(body);
   const record = match?.[1] ?? "";
   const matches = [...record.matchAll(ROUND)];
+  const waiting = new Map<number, boolean>();
   const rounds = matches.map(([, number, recheck, signature, effort, head], index) => {
     const text = record.slice(matches[index].index, matches[index + 1]?.index).trim();
     const prefix = record.slice(0, matches[index + 1]?.index);
     const handlings = new Map<number, string>();
+    const duplicates = new Set<number>();
     const titles = new Map<number, string>();
     let itemNum: number | undefined;
     let inReply = false;
@@ -71,6 +73,7 @@ export function ledger(description: string | null | undefined) {
       } else if (itemNum !== undefined) {
         const h = /^ +处理：(.*)$/.exec(line);
         if (h) {
+          if (inReply) duplicates.add(itemNum);
           inReply = true;
           handlings.set(itemNum, h[1].trim());
         } else if (inReply && line.trim()) {
@@ -78,9 +81,13 @@ export function ledger(description: string | null | undefined) {
         }
       }
     }
-    const claimedFixed = [...handlings]
-      .filter(([, reply]) => reply.length > 0 && !keptHandling(reply))
-      .map(([num]) => num);
+    const structured = text.split(/\n\d+\. /, 1)[0].includes(CHOICES);
+    const claimedFixed: number[] = [];
+    for (const [number, reply] of handlings) {
+      const answer = duplicates.has(number) ? undefined : decision(reply, structured);
+      waiting.set(number, !answer);
+      if (answer === "已修改") claimedFixed.push(number);
+    }
     return {
       number: Number(number),
       kind: (recheck ? "recheck" : "review") as "review" | "recheck",
@@ -90,7 +97,6 @@ export function ledger(description: string | null | undefined) {
       text,
       // High and medium findings are numbered and require the lead agent's decision; low findings are bulleted only.
       actionable: handlings.size,
-      // Items whose 处理： claims a code fix rather than an explicit 不改/保留/误报 decision.
       claimedFixed,
       // Each numbered item's heading line, as the record shows it: "**[中] path:line and the problem**".
       titles,
@@ -102,28 +108,6 @@ export function ledger(description: string | null | undefined) {
         .digest("hex"),
     };
   });
-  const waiting = new Map<number, boolean>();
-  let current: number | undefined;
-  let readingHandling = false;
-  for (const line of record.split("\n")) {
-    const item = ITEM.exec(line);
-    if (item) {
-      current = Number(item[1]);
-      waiting.set(current, true);
-      readingHandling = false;
-    } else if (isRoundLine(line) || isLowHeader(line)) {
-      current = undefined;
-      readingHandling = false;
-    } else if (current !== undefined) {
-      const handled = /^ +处理：(.*)$/.exec(line);
-      if (handled) {
-        readingHandling = true;
-        if (handled[1].trim()) waiting.set(current, false);
-      } else if (readingHandling && line.trim()) {
-        waiting.set(current, false);
-      }
-    }
-  }
   return {
     body,
     record: record.trim(),
@@ -145,10 +129,8 @@ export const recheckDone = (current: ReturnType<typeof ledger>) =>
   current.rounds.some((round) => round.kind === "recheck") ||
   (current.rounds.length >= 2 && current.rounds.slice(-2).every((round) => round.actionable > 0));
 
-const LEAD_DECIDES =
-  "审查器只列风险清单、不作通过或拒绝裁决：请负责人逐条核实高、中风险条目，在每条下方写明修法或不改理由后再交付。";
-const RECHECK_DONE =
-  "复核清单已出，不再进行下一轮审查：请负责人逐条核实，修好或在每条下方写明不改理由后重交即可进入检查与合并。";
+const LEAD_DECIDES = "审查器只列清单。请负责人逐条核实高、中风险条目。";
+const RECHECK_DONE = "复核清单已出，不再进行下一轮审查。";
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -169,7 +151,11 @@ export function renderRound(
   const actionable = [...high, ...medium];
   return [
     `${header}高风险 ${high.length} 条，中风险 ${medium.length} 条，低风险 ${low.length} 条。`,
-    ...(actionable.length ? [`\n${options.recheck ? RECHECK_DONE : LEAD_DECIDES}`] : []),
+    ...(actionable.length
+      ? [
+          `\n${options.recheck ? RECHECK_DONE : LEAD_DECIDES}处理栏请选择「${CHOICES}」之一，空格后写明改动或理由。承诺修改须推送修复提交。`,
+        ]
+      : []),
     ...actionable.map(({ level, title, how, text }, index) => {
       const tag = level === "high" ? "高" : "中";
       const body = `怎么发生：${how}\n${text}`

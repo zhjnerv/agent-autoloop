@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { HubError, type Hub } from "../protocol/client.ts";
 import { HOME } from "../host/home.ts";
 import { commandLine, processCommand } from "../host/command.ts";
@@ -162,7 +163,7 @@ async function groupAlive(entry: Entry): Promise<boolean | null> {
   }
 }
 
-function snapshot(file: string) {
+export function snapshot(file: string) {
   if (!existsSync(file)) return "";
   const size = statSync(file).size;
   if (size <= HEAD + TAIL) return readFileSync(file, "utf8");
@@ -172,7 +173,11 @@ function snapshot(file: string) {
     const end = Buffer.alloc(TAIL);
     readSync(fd, head, 0, HEAD, 0);
     readSync(fd, end, 0, TAIL, size - TAIL);
-    return `${head.toString("utf8")}\n${end.toString("utf8")}`;
+    const headText = new StringDecoder("utf8").write(head);
+    let tailStart = 0;
+    while (tailStart < end.length && (end[tailStart] & 0xc0) === 0x80) tailStart++;
+    const tailText = end.subarray(tailStart).toString("utf8");
+    return `${headText}\n[${size - HEAD - TAIL} bytes omitted]\n${tailText}`;
   } finally {
     closeSync(fd);
   }
@@ -438,7 +443,12 @@ export function createWorker({
   function read(entry: Entry, adapter: Adapter, code: number | null): Reading {
     const { out, err } = files(entry);
     try {
-      const reading = adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
+      const reading = adapter.read(
+        snapshot(out),
+        code,
+        code === null ? "" : snapshot(err),
+        entry.job.rule.doneRequiresReceipt,
+      );
       if (!reading) throw new Error("它什么也没给");
       return reading;
     } catch (error) {
@@ -449,13 +459,28 @@ export function createWorker({
     }
   }
 
-  function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
-    const original = { ...entry, turn: entry.turn - entry.repairs };
+  const originalTurn = (entry: Entry) => ({ ...entry, turn: entry.turn - entry.repairs });
+
+  function discardReceipt(entry: Entry, adapter: Adapter, problem: string, limitedUntil?: string) {
+    const original = originalTurn(entry);
     const reading = read(original, adapter, 0);
     const { result } = resultFrom(readMessage(reading.text ?? ""), {
       session: reading.session ?? (adapter.link ? entry.session : undefined),
       usage: entry.usage,
     });
+    // An opted-in rule cannot fall back to the original, unconfirmed done on any repair failure, even after restart.
+    if (entry.job.rule.doneRequiresReceipt && result.outcome === "done") {
+      // A normal receipt notice would stay open after a successful retry and suppress the hub's own failure alert.
+      log(`run ${entry.run}: required receipt failed; original message in ${files(original).out}`);
+      return endWith(entry, {
+        outcome: "failed",
+        error: fit(`完成回执无效（${problem}）`, 500),
+        ...(result.session && { session: result.session }),
+        ...(entry.usage && { usage: entry.usage }),
+        ...(dateTime(limitedUntil) && { limitedUntil }),
+      });
+    }
+    if (result.outcome === "failed" && dateTime(limitedUntil)) result.limitedUntil = limitedUntil;
     const notice: Notice = {
       title: `「${entry.job.rule.name}」的回执读不懂`,
       text: `这一轮按第一行算结束了，但它要中台做的事没有生效（${problem}）。原文在 ${files(original).out}，留 ${KEEP_DAYS} 天。`,
@@ -475,7 +500,8 @@ export function createWorker({
   /** A turn has ended. What it said is a result, or a reason to ask it again without redoing anything. */
   function conclude(entry: Entry, adapter: Adapter, code: number | null, unseen = false) {
     // Ignore the exit code only when we stopped a finished turn. It can still fail on its own during the grace period.
-    const seen = read(entry, adapter, entry.why === "finished" ? 0 : code);
+    const exit = entry.why === "finished" ? 0 : code;
+    const seen = read(entry, adapter, exit);
     entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
     const session = seen.session ?? (entry.turn > 0 ? madeUp(entry, adapter, seen) : undefined);
     if (seen.session) entry.session = seen.session;
@@ -491,9 +517,12 @@ export function createWorker({
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       return endWith(entry, { outcome: "failed", error, ...known, ...usage });
     }
-    if (seen.error !== undefined || !seen.text?.trim()) {
-      const error = seen.error || "没留下结果";
-      if (entry.repairs) return discardReceipt(entry, adapter, error);
+    // Some adapters report the final message even if their process subsequently failed.
+    const { doneRequiresReceipt } = entry.job.rule;
+    const badRepairExit = doneRequiresReceipt && entry.repairs > 0 && exit !== 0;
+    if (badRepairExit || seen.error !== undefined || !seen.text?.trim()) {
+      const error = seen.error || (badRepairExit ? "补写进程未正常退出" : "没留下结果");
+      if (entry.repairs) return discardReceipt(entry, adapter, error, seen.limitedUntil);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
       // Out of quota, a new one would fail the same way.
@@ -513,20 +542,28 @@ export function createWorker({
       const limited = dateTime(seen.limitedUntil) && { limitedUntil: seen.limitedUntil };
       return endWith(entry, { outcome: "failed", error: fit(error, 500), ...limited, ...known, ...usage });
     }
-    const message = readMessage(seen.text);
+    const message = readMessage(seen.text, doneRequiresReceipt);
     const { result, problem } = resultFrom(message, { session, usage: entry.usage });
+    if (entry.repairs && result.outcome === "failed" && (!problem || doneRequiresReceipt)) {
+      return discardReceipt(entry, adapter, result.error!);
+    }
+    if (entry.repairs && doneRequiresReceipt) {
+      const original = read(originalTurn(entry), adapter, 0);
+      if (readMessage(original.text ?? "").outcome !== result.outcome) {
+        return discardReceipt(entry, adapter, "补写时改变了原来的结论");
+      }
+    }
     if (!problem) {
-      if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
       if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
       return endWith(entry, result);
     }
-    // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
+    // Repair the message in the same session without repeating the work.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
       entry.resume = seen.session;
       try {
-        launch(entry, adapter, repairPrompt(problem));
+        launch(entry, adapter, repairPrompt(problem, doneRequiresReceipt));
         return;
       } catch (error) {
         return discardReceipt(entry, adapter, String(error));

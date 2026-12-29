@@ -7,6 +7,7 @@
 // Source event IDs must not collide with internally generated answer or timer IDs.
 // Quiet notices must not escape through a channel; a stale writer must receive Conflict rather than a database failure.
 // A queued run whose rule was removed or renamed waits for good, unnoticed, because nothing can claim it.
+// A recheck whose rule is removed before its time falls due tells the owner once with the note's opening and wakes no one.
 // A run stopped by its failed receipt puts that receipt's usage, session and dedupe mark back to what they were before it.
 // Existing logs can contain a queued run with an old agent after a rules change; replay must retain claimed configurations.
 // An input the kernel doesn't have must be refused, even one named like something every object inherits.
@@ -127,6 +128,43 @@ test("a queued run whose rule is gone stops and says so, and the rest of the que
     assert.match(open[0].text, /规则「意见」不在了/);
     act("rules", renamed);
     assert.equal(rows(view, "cards", { state: "open" }).length, 1, "told once");
+  } finally {
+    view.close();
+  }
+});
+test("a recheck due after its rule is gone tells the owner once instead of waking anyone", () => {
+  let view = seeded();
+  const act = (now: number, type: string, ...args: unknown[]) => {
+    const decided = decide(view, { type, args }, now, environment);
+    view = evolve(view, decided.facts);
+    return decided.value;
+  };
+  try {
+    act(1000, "ingest", "app", { id: "recheck-gone", type: "feedback.new", subject: "#old" });
+    const job = act(1000, "claimNext", "w1", "claim");
+    act(2000, "finish", job.run, job.token, {
+      outcome: "done",
+      summary: "约了复查",
+      later: [{ key: "recheck", at: new Date(5000).toISOString(), about: "核对上线" }],
+    });
+    const [timer] = rows(view, "timers", { event_id: null });
+    assert.ok(timer);
+    const renamed = structuredClone(rules);
+    renamed.rules.find((rule: { name: string }) => rule.name === "意见")!.name = "新名字";
+    act(3000, "rules", renamed);
+    act(5001, "tick");
+    assert.equal(rows(view, "runs").length, 1, "no new round is queued for the removed rule");
+    assert.equal(rows(view, "timers").length, 0, "the fired recheck is cleared");
+    const notices = rows(view, "cards", { key: `timer:${timer.id}:rule-gone` });
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].kind, "notice");
+    assert.equal(notices[0].rule, "意见");
+    assert.equal(notices[0].lane, "#old");
+    assert.match(notices[0].text, /规则「意见」不在了/);
+    assert.match(notices[0].text, /到期的复查「核对上线」不再派发/);
+    act(6000, "tick");
+    assert.equal(rows(view, "cards", { key: `timer:${timer.id}:rule-gone` }).length, 1, "said once");
+    assert.equal(rows(view, "runs").length, 1);
   } finally {
     view.close();
   }

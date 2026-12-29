@@ -2,7 +2,7 @@
 // `pull_request.labeled`, `issue_comment.created` and so on, the object's number as the subject. In rules.json:
 //   "sources": { "github": { "name": "GitHub", "adapter": "github" } }, and AGENT_AUTOLOOP_SECRET_GITHUB in secrets.env.
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { fit, itemSubject } from "../../worker/contract.ts";
+import { fit, fitLink, itemSubject } from "../../worker/contract.ts";
 
 type Input = { headers: Record<string, string | string[] | undefined>; body: string; secret: string };
 
@@ -25,7 +25,7 @@ export default function github({ headers, body, secret }: Input) {
       subject: itemSubject(repo, object?.number).replace(/[^A-Za-z0-9#._:/@-]/g, "-"),
       summary: fit(String(words ?? object?.title ?? payload.head_commit?.message ?? ""), 200),
       detail: fit(String(words ?? object?.body ?? ""), 4000),
-      link: encodeURI(
+      link: fitLink(
         String(
           payload.comment?.html_url ??
             payload.review?.html_url ??
@@ -33,7 +33,7 @@ export default function github({ headers, body, secret }: Input) {
             payload.repository?.html_url ??
             "",
         ),
-      ).slice(0, 500),
+      ),
     },
   ];
 }

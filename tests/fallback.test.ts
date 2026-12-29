@@ -15,7 +15,8 @@
 // waits for the reset when it has gone to a fallback; a reset time already past, or more than a week out, holds the agent anyway;
 // with all of them held, a manual round that gets through leaves the rest waiting for the first one back, or a round loses the
 // session of the one that last had it; work bound for a fallback on a machine that's gone isn't told of there, and is told
-// of on the held agent's instead; a review taken into a round that is then handed on doesn't go on in that agent's session.
+// of on the held agent's instead; a review taken into a round that is then handed on doesn't go on in that agent's session;
+// a manual round whose last fallback hits its limit bounces straight back to the already-limited primary agent instead of waiting.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -331,4 +332,34 @@ test("a reset time already past, or more than a week out, is a misread and holds
 test("a fallback has to be another registered agent", () => {
   assert.throws(() => parseRules(rulesWith({ a1: "nobody" }), 0, "UTC"), /fallback/);
   assert.throws(() => parseRules(rulesWith({ a1: "a1" }), 0, "UTC"), /fallback/);
+});
+
+test("a manual round waits when its last fallback hits a limit and every agent is held", () => {
+  const it = hub();
+  const started = it.act("runRule", "意见", "owner", { subject: "#1" });
+  const round = started.run;
+  for (const [expectedAgent, minutes] of [
+    ["a1", 60],
+    ["a2", 30],
+    ["a3", 90],
+  ] as const) {
+    const job = it.claim();
+    assert.equal(job?.run, round);
+    assert.equal(job?.agent.id, expectedAgent);
+    it.act("finish", job.run, job.token, it.limited(minutes));
+  }
+  assert.equal(it.claim(), null, "must not bounce straight back to the already-limited primary agent");
+  assert.equal(it.run(round).parked, 1, "must park the round until the earliest reset");
+  const told = it.cards().find((card) => card.key === `run:${round}:failing`);
+  assert.match(told?.text ?? "", /会自动再试/, "failing card must report automatic retry time");
+  assert.doesNotMatch(
+    told?.text ?? "",
+    /已交给替补马上接着做/,
+    "failing card must not claim a free fallback took over",
+  );
+  it.pass(30);
+  it.act("tick");
+  const resumed = it.claim();
+  assert.deepEqual([resumed?.run, resumed?.agent.id], [round, "a2"], "earliest reset agent resumes the round");
+  it.check();
 });

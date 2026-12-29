@@ -10,8 +10,14 @@
 // that doesn't say "signature" is taken for a hub failure; a webhook's secret leaks into anything it returns; the owner's
 // key opens the worker's door; a page other than a card's exists; a card's link still answers or shows the card after its
 // week, or sends you to a command that doesn't work; a link opens when no channel takes links; a channel isn't told which
-// matter a card is about, so a task sent in one chat can't be answered in that chat; an empty or malformed choice selects an
-// option.
+// matter a card is about, so a task sent in one chat can't be answered in that chat; a card's note left for the next
+// round goes to a channel or shows on its link page; an empty or malformed choice selects an option; a resolve's
+// reason limit counts characters, not UTF-16 code units; a claim id limit also counts characters, not UTF-16 code units;
+// a delivery report silently drops an unknown field;
+// a delivery report accepts a version or ref the card schema refuses, or a failure without a reason; a failure whose reason is
+// long is refused, so the hub never learns of it. Invalid UTF-8 is silently changed into replacement characters before JSON
+// validation and stored as different input. A route id beyond JavaScript's safe integer range is rounded and can address a
+// different event, run or card.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -66,7 +72,7 @@ after(() => {
 type Options = {
   key?: string;
   body?: unknown;
-  raw?: string;
+  raw?: BodyInit;
   method?: string;
   headers?: Record<string, string>;
   redirect?: RequestRedirect;
@@ -111,6 +117,27 @@ test("each door takes its own kind of key and no other", async () => {
 
 test("a bad body is refused", async () => {
   assert.equal((await call("/v1/events", { key: keys.app, raw: "{not json" })).status, 400);
+  const before = all("SELECT id FROM events").length;
+  // A character missing its second byte, a second byte on its own, and a character cut off by the end of the body.
+  for (const [bytes, end] of [
+    [[0xc3], '","type":"feedback.new"}'],
+    [[0x80], '","type":"feedback.new"}'],
+    [[0xe4, 0xb8], ""],
+  ] as const) {
+    const invalid = Buffer.concat([Buffer.from('{"id":"'), Buffer.from(bytes), Buffer.from(end)]);
+    assert.equal((await call("/v1/events", { key: keys.app, raw: invalid })).status, 400);
+  }
+  const marked = `\ufeff${JSON.stringify({ id: "marked", type: "feedback.new" })}`;
+  assert.equal(
+    (await call("/v1/events", { key: keys.app, raw: marked })).status,
+    400,
+    "a byte order mark isn't dropped",
+  );
+  assert.equal(
+    all("SELECT id FROM events").length,
+    before,
+    "invalid bytes are not stored under replacement characters",
+  );
   assert.equal(
     (
       await call("/v1/events", {
@@ -167,6 +194,17 @@ test("a worker's wait: what arrives while it waits comes at once; nothing comes,
   assert.equal(conflict.status, 409);
   const bad = await call(`/v1/work?claim=${"x".repeat(201)}&wait=0`, { key: keys.w2 });
   assert.equal(bad.status, 400);
+});
+
+test("a claim id's limit counts code points, not UTF-16 code units", async () => {
+  const accepted = await call(`/v1/work?claim=${encodeURIComponent("😀".repeat(200))}&wait=0&capacity=0`, {
+    key: keys.w2,
+  });
+  assert.equal(accepted.status, 200);
+  const refused = await call(`/v1/work?claim=${encodeURIComponent("😀".repeat(201))}&wait=0&capacity=0`, {
+    key: keys.w2,
+  });
+  assert.equal(refused.status, 400);
 });
 
 test("a source tells under its own name, once per key; a worker only as its own task", async () => {
@@ -267,6 +305,41 @@ test("a channel is told which matter a card is about, so it can answer where the
   );
 });
 
+test("a card's note left for the next round goes neither to a channel nor to its link page", async () => {
+  const title = "内部备注不外传";
+  const about = "只留给下一轮的备注-56，不外传";
+  createCard({
+    key: "about-56",
+    kind: "ask",
+    title,
+    text: "选一个",
+    options: ["甲", "乙"],
+    rule: "意见",
+    lane: "#about-56",
+    about,
+  });
+  let card: any;
+  for (;;) {
+    const { json } = await call("/v1/cards/next?wait=0", { key: keys.plain });
+    if (!json.card) break;
+    if (json.card.title === title) card = json.card;
+    await call(`/v1/cards/${json.card.id}/delivered`, {
+      key: keys.plain,
+      body: { version: json.card.version, ref: "p" },
+    });
+  }
+  assert.ok(card, "the channel got the card");
+  assert.equal(card.lane, "#about-56", "the channel still knows which matter to answer in");
+  assert.ok(
+    !("about" in card) && !JSON.stringify(card).includes(about),
+    "the note stays on the hub, out of the channel",
+  );
+  const page = await call(new URL(card.link).pathname);
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes(title), "the link shows the card");
+  assert.ok(!page.text.includes(about), "the note is not on the public page either");
+});
+
 test("the owner's key reads everything, answers, resolves and stops; nothing else does, and there's no sign-in", async () => {
   assert.equal((await call("/v1/login/code", { key: keys.owner, body: {} })).status, 404);
   assert.equal((await call("/login?code=x", { redirect: "manual" })).status, 404);
@@ -298,6 +371,91 @@ test("the owner's key reads everything, answers, resolves and stops; nothing els
   assert.equal((await call(`/v1/runs/${waiting.json.job.run}/cancel`, { body: {} })).status, 401);
   assert.equal((await call(`/v1/runs/${waiting.json.job.run}/cancel`, { key: keys.owner, body: {} })).status, 200);
   assert.deepEqual((await call("/v1/work?claim=c-11&wait=0", { key: keys.w1 })).json.cancel, [waiting.json.job.run]);
+});
+
+test("resolving a card counts the reason in characters, not UTF-16 code units", async () => {
+  const emoji = "😀".repeat(1000);
+  const ok = createCard({ key: "resolve-codepoints", kind: "notice", title: "按码点结案", text: "内容" }).card;
+  const accepted = await call(`/v1/cards/${ok}/resolve`, { key: keys.owner, body: { reason: emoji } });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.json, { changed: true });
+  const over = createCard({ key: "resolve-codepoints-over", kind: "notice", title: "按码点超限", text: "内容" }).card;
+  const refused = await call(`/v1/cards/${over}/resolve`, { key: keys.owner, body: { reason: emoji + "😀" } });
+  assert.equal(refused.status, 400);
+  assert.match(refused.json.error, /1000/);
+});
+
+test("a card delivery report needs a positive safe integer version", async () => {
+  const id = createCard({ key: "delivery-version", kind: "notice", title: "版本校验", text: "内容" }).card;
+  for (const version of [0, -1, Number.MAX_SAFE_INTEGER + 1, 1.5, "2"]) {
+    const refused = await call(`/v1/cards/${id}/delivered`, { key: keys.chat, body: { version, ref: "om_x" } });
+    assert.equal(refused.status, 400, String(version));
+  }
+  const accepted = await call(`/v1/cards/${id}/delivered`, { key: keys.chat, body: { version: 1, ref: "om_x" } });
+  assert.equal(accepted.status, 200);
+});
+
+test("a card delivery report refuses unknown fields instead of dropping them", async () => {
+  const id = createCard({ key: "delivery-fields", kind: "notice", title: "报告字段", text: "内容" }).card;
+  const free = await call(`/v1/cards/${id}/delivered`, { key: keys.chat, body: { version: 1, ref: "om_x" } });
+  assert.equal(free.status, 200);
+  const typo = await call(`/v1/cards/${id}/delivered`, {
+    key: keys.chat,
+    body: { version: 1, refer: "om_dropped" },
+  });
+  assert.equal(typo.status, 400);
+  assert.match(typo.json.error, /refer/);
+  const extra = await call(`/v1/cards/${id}/failed`, {
+    key: keys.chat,
+    body: { version: 1, error: "没发出去", reason: "写错了字段" },
+  });
+  assert.equal(extra.status, 400);
+  assert.match(extra.json.error, /reason/);
+  const proto = await call(`/v1/cards/${id}/delivered`, {
+    key: keys.chat,
+    raw: '{"version":1,"__proto__":{"ref":"x"}}',
+  });
+  assert.equal(proto.status, 400);
+  assert.match(proto.json.error, /__proto__/);
+});
+
+test("a card delivery report checks its ref and failed error against the schema", async () => {
+  const id = createCard({ key: "delivery-shape", kind: "notice", title: "报告形状", text: "内容" }).card;
+  const badRef = await call(`/v1/cards/${id}/delivered`, { key: keys.chat, body: { version: 1, ref: 42 } });
+  assert.equal(badRef.status, 400, "ref must be a string or null");
+  const tooLongRef = await call(`/v1/cards/${id}/delivered`, {
+    key: keys.chat,
+    body: { version: 1, ref: "😀".repeat(501) },
+  });
+  assert.equal(tooLongRef.status, 400, "ref is limited by code points");
+  const goodRef = await call(`/v1/cards/${id}/delivered`, {
+    key: keys.chat,
+    body: { version: 1, ref: "😀".repeat(500) },
+  });
+  assert.equal(goodRef.status, 200);
+  for (const error of [undefined, null, 42]) {
+    const refused = await call(`/v1/cards/${id}/failed`, { key: keys.chat, body: { version: 1, error } });
+    assert.equal(refused.status, 400, String(error));
+  }
+  const accepted = await call(`/v1/cards/${id}/failed`, { key: keys.chat, body: { version: 1, error: "没发出去" } });
+  assert.equal(accepted.status, 200);
+  // Channels report whatever their program said: a long reason is cut and still recorded, or the failure would be lost.
+  const long = await call(`/v1/cards/${id}/failed`, { key: keys.chat, body: { version: 1, error: "😀".repeat(400) } });
+  assert.equal(long.status, 200);
+  const kept = one<{ error: string }>("SELECT error FROM deliveries WHERE card_id = ? AND channel = 'chat'", [id])!;
+  assert.equal(kept.error, "😀".repeat(300));
+});
+
+test("event, run and card route ids must be positive safe integers", async () => {
+  // The second is read as Infinity.
+  for (const huge of [String(Number.MAX_SAFE_INTEGER + 1), "9".repeat(400)]) {
+    assert.equal((await call(`/v1/events/${huge}`, { key: keys.app })).status, 400);
+    assert.equal((await call(`/v1/runs/${huge}/why`, { key: keys.owner })).status, 400);
+    assert.equal(
+      (await call(`/v1/cards/${huge}/delivered`, { key: keys.chat, body: { version: 1, ref: "x" } })).status,
+      400,
+    );
+  }
 });
 
 const form = (path: string, fields: string) =>

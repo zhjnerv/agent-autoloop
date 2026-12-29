@@ -3,7 +3,8 @@
 // paused rule is accepted; the state doesn't show who paused what, why and until when; a task that runs elsewhere, even one that can ask and go on in its cwd, is paused or run as if it were a rule; the
 // command line doesn't reach these doors or says nothing useful. What a pause skipped isn't counted while it lasts, isn't
 // listed in full when it's lifted, takes in what an earlier pause skipped, or can't be replayed in one go after the lift;
-// its count and the events it lists disagree once more were skipped than it lists;
+// its count and the events it lists disagree once more were skipped than it lists; the top-level skipped list drops an
+// event after its replay or keeps more than its newest 20;
 // the command line doesn't say a pause holds nothing back for later, or leaves the owner to find the skipped events.
 // The state leaves out the model a task elsewhere was registered with, or makes one up for a task that named none.
 import assert from "node:assert/strict";
@@ -124,11 +125,17 @@ test("what a pause skips is counted while it lasts, listed when it's lifted, and
   );
   assert.equal(resumed.json.paused.skipped.count, 2, "only this pause's");
   assert.equal((await post(rule("意见", "replay"), {})).status, 400);
+  assert.equal((await post(rule("意见", "replay"), { since: "2027-02-30T10:00:00Z" })).status, 400, "impossible date");
   assert.equal((await post(rule("意见", "replay"), { since }, worker)).status, 401);
   const replayed = await post(rule("意见", "replay"), { since });
   assert.deepEqual(replayed.json.events, [first, second]);
   assert.equal(replayed.json.runs.length, 2);
   assert.deepEqual((await post(rule("意见", "replay"), { since })).json, { events: [], runs: [] });
+  const replayedState = await state();
+  assert.ok(
+    [first, second].every((id) => replayedState.skipped.some((e: any) => e.id === id)),
+    "replayed events remain in the top-level skipped list",
+  );
   assert.ok(
     (await state()).skipped.some((e: any) => e.id === earlier),
     "what the earlier pause skipped stays as it was",
@@ -144,6 +151,13 @@ test("what a pause skips is counted while it lasts, listed when it's lifted, and
     many.slice().reverse().slice(0, 20),
   );
   assert.equal(capped.events.length, 20, "the list keeps to the newest 20");
+  const manySkipped = (await state()).skipped;
+  assert.equal(manySkipped.length, 20);
+  assert.deepEqual(
+    manySkipped.map((e: any) => e.id),
+    capped.events.map((e: any) => e.id),
+    "the top-level skipped list also keeps to the newest 20",
+  );
   await post(rule("意见", "resume"));
   const schedule = await post(rule("巡检", "pause"), {});
   assert.equal(schedule.json.paused.skipped, null, "a schedule skips moments, not events");

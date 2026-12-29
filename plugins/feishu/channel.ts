@@ -90,13 +90,15 @@ export function render(card: Card) {
           rows: 2,
           auto_resize: true,
           max_length: 1000,
-          label: { tag: "plain_text", content: notice ? "处理说明（可不填）" : "选项都不合适，就直接写回答" },
+          // The label stays while typing, the placeholder goes: an option click doesn't carry the words, so the label says so.
+          label: {
+            tag: "plain_text",
+            content: notice ? "处理说明（可不填）" : "写了字要点“提交文字”，点选项不会带上写的字",
+          },
           label_position: "top",
           placeholder: {
             tag: "plain_text",
-            content: notice
-              ? "比如：已回复他视频下周发；或：群发广告，不用管"
-              : "写好点“提交文字”；写了再点选项，文字不会带上",
+            content: notice ? "比如：已回复他视频下周发；或：群发广告，不用管" : "选项都不合适，就直接写回答",
           },
         },
         {
@@ -187,9 +189,9 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
         continue;
       }
       if (!card) continue;
+      let ref = card.ref;
       try {
         const content = JSON.stringify(render(card));
-        let ref = card.ref;
         if (ref) {
           try {
             await updateMessage(ref, content);
@@ -204,10 +206,15 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
           }
           // The key is the card alone, not its version: a report that got lost must not make a second message.
         } else ref = await sendMessage(`agent-autoloop-card-${card.id}`, content);
-        await hub.delivered(card.id, card.version, ref);
       } catch (error) {
         log(`card ${card.id} not sent: ${error}`);
         await hub.failed(card.id, card.version, String(error)).catch(() => {});
+        continue;
+      }
+      try {
+        await hub.delivered(card.id, card.version, ref);
+      } catch (error) {
+        log(`card ${card.id} sent, but the delivery receipt wasn't reported: ${error}`);
       }
     }
   }

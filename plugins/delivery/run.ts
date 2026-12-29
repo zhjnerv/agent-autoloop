@@ -222,6 +222,8 @@ if (import.meta.main) {
     options: {
       "test-local-health": { type: "boolean" },
       "auto-merge": { type: "boolean" },
+      "review-by-agent": { type: "boolean" },
+      "risk-command": { type: "string" },
       "review-policy": { type: "string" },
       "review-status": { type: "string" },
       toolkit: { type: "string" },
@@ -236,6 +238,8 @@ if (import.meta.main) {
       : JSON.parse(readFileSync(process.env.AGENT_AUTOLOOP_CONTEXT!, "utf8"));
   run(repo, context, values["test-local-health"], {
     autoMerge: values["auto-merge"],
+    reviewByAgent: values["review-by-agent"],
+    riskCommand: values["risk-command"],
     reviewPolicy: values["review-policy"],
     reviewStatus: values["review-status"],
     toolkit: values.toolkit,

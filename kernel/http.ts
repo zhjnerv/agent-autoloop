@@ -5,7 +5,7 @@ import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { iso, type Row, type View } from "./evolve.ts";
 import { agentsOf, cancels, cardView, configuration, eventOutcome } from "./query.ts";
 import { eventRule, ruleOf } from "./rules.ts";
-import { isAsk, MAX_BODY } from "../protocol/validate.ts";
+import { isAsk, MAX_BODY, zonedTime } from "../protocol/validate.ts";
 
 export type Services = {
   now(): number;
@@ -49,7 +49,12 @@ async function readText(request: Request) {
     if (size > 8 * MAX_BODY) throw new TooLarge();
   }
   if (size > MAX_BODY) throw new TooLarge();
-  return Buffer.concat(chunks).toString("utf8");
+  try {
+    // A byte order mark stays in the text: dropped, a webhook's signature would be checked against other bytes than were sent.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+  } catch {
+    throw new InputError("请求正文不是 UTF-8");
+  }
 }
 
 async function readJson(request: Request) {
@@ -62,6 +67,11 @@ async function readJson(request: Request) {
 }
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: NO_STORE });
+function idOf(value: string | undefined) {
+  const id = Number(value);
+  if (!value || !POSITIVE_ID.test(value) || !Number.isSafeInteger(id)) throw new InputError("编号不正确");
+  return id;
+}
 function statusOf(error: unknown) {
   if (error instanceof TooLarge) return 413;
   if (error instanceof InputError) return 400;
@@ -163,7 +173,7 @@ async function work(call: Call) {
   const { services, request, url, token } = call;
   const worker = requireKey(call, "worker");
   const claim = url.searchParams.get("claim") ?? "";
-  if (!claim || claim.length > 200) throw new InputError("claim 是这次领活的编号，最多 200 字");
+  if (!claim || [...claim].length > 200) throw new InputError("claim 是这次领活的编号，最多 200 字");
   const running = (url.searchParams.get("running") ?? "").split(",").filter((id) => POSITIVE_ID.test(id));
   act(call, "heartbeat", worker, running.map(Number));
   const until = waitUntil(call);
@@ -196,7 +206,7 @@ async function cardAction(call: Call, id: number, action: string) {
   const given = await readJson(call.request);
   if (action === "resolve") {
     const reason = given?.reason;
-    if (typeof reason !== "string" || !reason.trim() || reason.length > 1000) {
+    if (typeof reason !== "string" || !reason.trim() || [...reason].length > 1000) {
       throw new InputError("写一句处理结果，最多 1000 字");
     }
     return json({ changed: act(call, "resolve", id, reason.trim(), "本人") });
@@ -205,9 +215,23 @@ async function cardAction(call: Call, id: number, action: string) {
     const who = channel ? { by: given?.by, ref: given?.ref, channel } : { by: "本人" };
     return json(act(call, "answer", id, { choice: given?.choice, text: given?.text, ...who }));
   }
-  if (!Number.isInteger(given?.version)) throw new InputError("要说明是哪个版本");
-  const ref = typeof given.ref === "string" ? given.ref : null;
-  act(call, action, channel, id, given.version, action === "delivered" ? ref : String(given.error ?? ""));
+  if (!Number.isSafeInteger(given?.version) || given.version < 1) throw new InputError("要说明是哪个版本");
+  const allowed = action === "delivered" ? ["version", "ref"] : ["version", "error"];
+  const unknown = Object.keys(given).filter((field) => !allowed.includes(field));
+  if (unknown.length) throw new InputError(`不认识的字段：${unknown.join("、")}`);
+  if (action === "delivered") {
+    const ref = given.ref ?? null;
+    if (ref !== null && (typeof ref !== "string" || [...ref].length > 500)) {
+      throw new InputError("消息编号必须是字符串，最多 500 字");
+    }
+    act(call, action, channel, id, given.version, ref);
+  } else {
+    const error = given.error;
+    // A longer one is cut where it's kept, not refused: channels pass on whatever their program said, and a refused report
+    // loses both the reason and the retry schedule.
+    if (typeof error !== "string") throw new InputError("失败原因必须是字符串");
+    act(call, action, channel, id, given.version, error);
+  }
   return json({ ok: true });
 }
 
@@ -246,7 +270,7 @@ async function control(call: Call, encoded: string, action: string) {
   const type = CONTROL_INPUTS[action];
   if (action === "replay") {
     const { since } = given as Row;
-    const from = typeof since === "string" && /(Z|[+-]\d\d:\d\d)$/.test(since) ? Date.parse(since) : NaN;
+    const from = zonedTime(since);
     if (!Number.isFinite(from)) throw new InputError("since 要是带时区的 ISO 时间：补跑从这个时间起暂停时跳过的事件");
     // Picked out here and checked again as they're taken, so what another replay took in between isn't taken twice.
     const events = call.services.skipped(name, iso(from), true).events.map((event) => event.id);
@@ -264,7 +288,8 @@ async function control(call: Call, encoded: string, action: string) {
 function state(call: Call) {
   requireKey(call, "owner");
   const before = call.url.searchParams.get("before");
-  if (before !== null && !POSITIVE_ID.test(before)) throw new InputError("编号不正确");
+  if (before !== null && (!POSITIVE_ID.test(before) || !Number.isSafeInteger(Number(before))))
+    throw new InputError("编号不正确");
   return json(call.services.state(call.now, before === null ? undefined : Number(before)));
 }
 
@@ -304,14 +329,14 @@ async function route(call: Call): Promise<Response> {
   const sent = /^\/v1\/events\/([1-9][0-9]*)$/.exec(path);
   if (method === "GET" && sent) {
     // Another source's event is as missing as one never sent: a source can't learn which numbers are taken.
-    const found = eventOutcome(call.view, requireKey(call, "source"), Number(sent[1]));
+    const found = eventOutcome(call.view, requireKey(call, "source"), idOf(sent[1]));
     if (!found) throw new NotFound("没有这条事件");
     return json(found);
   }
   if (method === "POST" && path === "/v1/tell") return tell(call);
   if (method === "GET" && path === "/v1/work") return work(call);
   const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why)$/.exec(path) ?? [];
-  const runId = Number(runPart);
+  const runId = action ? idOf(runPart) : NaN;
   if (method === "GET" && action === "why") {
     requireKey(call, "owner");
     return json(services.why(runId));
@@ -324,7 +349,7 @@ async function route(call: Call): Promise<Response> {
   if (method === "POST" && action === "result") return json(act(call, "finish", runId, token, await readJson(request)));
   if (method === "GET" && path === "/v1/cards/next") return nextCard(call);
   const card = /^\/v1\/cards\/([1-9][0-9]*)\/(delivered|failed|answer|resolve)$/.exec(path);
-  if (method === "POST" && card) return cardAction(call, Number(card[1]), card[2]);
+  if (method === "POST" && card) return cardAction(call, idOf(card[1]), card[2]);
   const ruleControl = /^\/v1\/rules\/([^/]+)\/(pause|resume|run|replay)$/.exec(path);
   if (method === "POST" && ruleControl) return control(call, ruleControl[1], ruleControl[2]);
   if (method === "GET" && path === "/v1/runs") {

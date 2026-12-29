@@ -3,8 +3,9 @@
 // couldn't work, or that there was nothing to do, is taken as work done; a heading or a receipt ends up in the summary; a
 // receipt that doesn't parse, has unknown fields or breaks the protocol's limits is applied rather than sent back to be
 // rewritten; the receipt isn't found when the message says something after it, or a code block of another kind is taken for
-// one; a code fence inside one of the receipt's strings cuts it short; a receipt within every limit of its own but
-// bigger as a whole than the hub takes in one request is handed in, refused and lost instead of sent back to be rewritten; a result longer than the hub takes is sent as it
+// one; an unfinished correction silently leaves the earlier receipt in force; a code fence inside one of the receipt's
+// strings cuts it short; a receipt within every limit of its own but bigger as a whole than the hub takes in one request
+// is handed in, refused and lost instead of sent back to be rewritten; a result longer than the hub takes is sent as it
 // is, or is cut through the middle of a character so its last glyph reaches the hub as garbage; a browser/login block is
 // reported as retryable failure; a session carried on keeps to the copy of its skill it read
 // before, though the skill has changed since. A rule's session title isn't the first line, so every run of it looks the
@@ -12,10 +13,12 @@
 // The prompt leaves out the receipt limits Agents trip on (a cancelled follow-up given a time, an event summary over 200
 // characters, a link that isn't a web address), so the whole receipt is sent back to be rewritten or dropped. A rule's
 // tags sit in the context file without the prompt saying what they are, or the prompt of a rule without them changes.
+// A source's link that is already percent-encoded is encoded again and opens the wrong page, or the limit cuts it through
+// the middle of a character.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MAX_BODY, parseResult } from "../protocol/validate.ts";
-import { promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
+import { fitLink, promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
 
 const job = (over: object = {}) => ({
   run: 7,
@@ -64,6 +67,34 @@ test("the prompt names the rule's tags in the context file only when the rule ha
   const tagged = { ...base, context: { ...base.context, tags: ["shop"] } };
   assert.match(promptFor(tagged as any, "/tmp/ctx.json"), /tags 是这条规则的标签/);
   assert.doesNotMatch(promptFor(base as any, "/tmp/ctx.json"), /tags/);
+});
+
+test("fitLink preserves existing percent escapes while encoding raw characters", () => {
+  assert.equal(
+    fitLink("https://example.test/a%20b/%E4%B8%AD?q=hello world"),
+    "https://example.test/a%20b/%E4%B8%AD?q=hello%20world",
+  );
+});
+
+test("fitLink never cuts through an escaped character, and takes broken escapes without failing", () => {
+  const start = "https://example.test/";
+  for (const [character, escaped] of [
+    ["é", "%C3%A9"],
+    ["中", "%E4%B8%AD"],
+    ["😀", "%F0%9F%98%80"],
+  ]) {
+    for (const given of [character, escaped, escaped.toLowerCase()]) {
+      for (let room = 0; room < escaped.length; room++) {
+        assert.equal(fitLink(`${start}${given}`, start.length + room), start);
+      }
+      assert.equal(decodeURI(fitLink(`${start}${given}`, start.length + escaped.length)), `${start}${character}`);
+    }
+  }
+  assert.equal(fitLink(`${start}100%`), `${start}100%25`);
+  assert.equal(fitLink(`${start}%E`), `${start}%25E`);
+  assert.equal(fitLink(`${start}%ZZ`), `${start}%25ZZ`);
+  assert.equal(fitLink(`${start}%E4%B8/%FF%FF`), `${start}%E4%B8/%FF%FF`);
+  assert.equal(fitLink(`${start}${"%E4".repeat(5000)}`).length <= 500, true);
 });
 
 test("the prompt says what to do and how to end, but not what anyone wrote", () => {
@@ -206,6 +237,18 @@ test("the receipt is the last code block of its kind, wherever it sits", () => {
   assert.equal(readMessage("```agent-autoloop\n{}\n```").summary, "");
 });
 
+test("an unfinished correction cannot leave the first receipt in force", () => {
+  const open = "```agent-autoloop";
+  const first = "核对结束\n" + open + '\n{"later":[{"key":"k","at":"2030-02-01T00:00:00Z","about":"核对"}]}\n```';
+  const cancel = open + '\n{"later":[{"key":"k","cancel":true}]}';
+  for (const correction of [cancel + "```", cancel, open]) {
+    const { result, problem } = resultFrom(readMessage(first + "\n改为取消\n" + correction), {});
+    assert.match(problem ?? "", /没有结尾/);
+    assert.deepEqual(result, { outcome: "done", summary: "核对结束" });
+  }
+  assert.deepEqual(readMessage(first + "\n" + cancel + "\r\n```").receipt, { later: [{ key: "k", cancel: true }] });
+});
+
 test("a code fence inside the receipt's strings is part of the text, not where the receipt ends", () => {
   const detail = "步骤：\n```sh\nls\n```\n```agent-autoloop\n{}\n```";
   const events = [
@@ -259,9 +302,10 @@ test("a result is put together and checked as the hub will check it", () => {
   );
   assert.match(broken.problem!, /ask/);
   assert.deepEqual(broken.result, { outcome: "done", summary: "好了" }, "what stands without the receipt");
-  // The leading "a" puts the 500th unit inside a pair; with pairs alone the cut would fall between two characters.
+  // Astral characters count once on the wire even though JavaScript stores each in two UTF-16 units.
   const long = resultFrom({ outcome: "done", summary: "a" + "😀".repeat(600) }, {});
-  assert.equal(long.result.summary!.length, 499, "not cut through a character, and only the half dropped");
+  assert.equal([...long.result.summary!].length, 500);
+  assert.equal(long.result.summary, "a" + "😀".repeat(499));
   assert.ok(resultFrom({ outcome: "failed", error: "x".repeat(600) }, {}).result.error!.length <= 500);
 });
 
@@ -292,4 +336,43 @@ test("asking for a rewrite says not to redo anything", () => {
   const text = repairPrompt("不是合法的 JSON");
   assert.match(text, /不是合法的 JSON/);
   assert.match(text, /不要重做/);
+});
+
+test("a rule that requires a receipt says so in the prompt, and one that doesn't is left alone", () => {
+  const withIt = { ...job(), rule: { ...job().rule, doneRequiresReceipt: true } };
+  const text = promptFor(withIt as any, "/tmp/ctx.json");
+  assert.match(text, /完成时必须附回执/);
+  assert.match(text, /没跑成/);
+  assert.ok(text.includes('{"done":true}'));
+  assert.doesNotMatch(text, /什么都不需要就不附|执行日志\.md|"decided"/);
+  const plain = promptFor(job() as any, "/tmp/ctx.json");
+  assert.match(plain, /什么都不需要就不附/);
+  assert.doesNotMatch(plain, /完成时必须附回执|"done"|执行日志\.md|"decided"/);
+  assert.equal(promptFor(job({ rule: { ...job().rule, doneRequiresReceipt: false } }) as any, "/tmp/ctx.json"), plain);
+});
+
+test("only a rule requiring a receipt accepts explicit completion without actions", () => {
+  const said = (receipt: unknown, line = "已核对") =>
+    line + "\n```agent-autoloop\n" + JSON.stringify(receipt) + "\n```";
+  const confirmed = said({ done: true });
+  assert.ok(readMessage(confirmed).problem, "the default contract is unchanged");
+  assert.deepEqual(resultFrom(readMessage(confirmed, true), {}), { result: { outcome: "done", summary: "已核对" } });
+  for (const invalid of [
+    {},
+    { ask: [], events: [] },
+    { done: false },
+    { done: "true" },
+    { done: true, ask: [1] },
+    { decided: [] },
+  ]) {
+    assert.ok(resultFrom(readMessage(said(invalid), true), {}).problem, JSON.stringify(invalid));
+  }
+  assert.ok(readMessage(said({ done: true }, ""), true).problem, "the conclusion is required too");
+  assert.ok(readMessage(confirmed + "\n" + said({}), true).problem, "the last block wins");
+  const receipt = { later: [{ key: "verify", cancel: true }] };
+  assert.deepEqual(resultFrom(readMessage(said(receipt), true), {}), {
+    result: { outcome: "done", summary: "已核对", ...receipt },
+  });
+  assert.deepEqual(readMessage("没事可做：已核对", true), { outcome: "nothing", summary: "已核对" });
+  assert.deepEqual(readMessage("没跑成：断网", true), { outcome: "failed", error: "断网" });
 });

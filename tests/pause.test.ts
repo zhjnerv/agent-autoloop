@@ -2,20 +2,25 @@
 // or piles up its moments and fires them all on resume; a resume after the hub slept through the pause runs a moment that
 // fell in it; a pause with an end doesn't end, or its end fires what was skipped; a paused event rule still takes the
 // event, or loses the record that it skipped it; another rule matching the same event is held back too; a run queued
-// before the pause, or an answer that came during it, is handed out while paused or lost; a pause is forgotten when the
+// before the pause, or an answer that came during it, is handed out while paused or lost; a recheck that comes due while
+// its rule is paused is handed out or lost; a pause is forgotten when the
 // projection is rebuilt from the log; running now doesn't go through the queue, isn't marked as the owner's, waits out a
-// retry backoff, runs a paused rule, or takes a subject no event could carry; an unknown rule is accepted; pausing again
+// retry backoff, runs a paused rule, or takes a subject no event could carry; a manual round queued while a round is
+// going loses its mark and waits out the failed round's backoff when that round fails into it; an unknown rule is
+// accepted; pausing again
 // with nothing new adds a fact or restarts the pause's clock. A resume doesn't say which pause it lifted; a replay hands
 // the rule anything but the events its pause skipped as they came, hands one over twice, goes ahead while the rule is
 // still paused, changes the event's own record, keeps it from another rule its pause also skipped it for, or leaves no
-// trace in the run's story that it was a replay. Past its end, a pause no tick has lifted yet still shows the rule as
-// paused.
+// trace in the run's story that it was a replay; a replay that merges into a run already waiting shows up in that run's
+// story or lists its trigger event a second time. Past its end, a pause no tick has lifted yet still shows the rule as
+// paused. A paused rule taken out of the rules file can still have its pause lifted, and coming back doesn't restore it.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { at, setup } from "./helpers.ts";
 
 setup("pause");
-const { execute, getView, tick, ingest, claimNext, heartbeat, finish, stateOf, logAfter, db, why } =
+const { execute, getView, tick, ingest, claimNext, heartbeat, finish, stateOf, logAfter, db, why, parseRules } =
   await import("./hub.ts");
 const { rebuild } = await import("../kernel/store.ts");
 const { eventOutcome } = await import("../kernel/query.ts");
@@ -86,6 +91,8 @@ test("a pause with an end lifts itself then, and the moments inside it stay skip
   assert.deepEqual(ticks(), ["巡检@2026-10-18T02:15:00.000Z"]);
   assert.throws(() => pause("巡检", { until: new Date(at(10)).toISOString() }, at(20)), /晚于现在/);
   assert.throws(() => pause("巡检", { until: "2026-10-18 12:00" }, at(20)), /带时区/);
+  assert.throws(() => pause("巡检", { until: "2027-02-30T10:00:00Z" }, at(20)), /until/, "impossible date");
+  assert.doesNotThrow(() => pause("巡检", { until: "2026-10-18T12:00+08:00" }, at(20)), "seconds may be left out");
 });
 
 test("a paused event rule skips the event and says so; another rule on the same event still takes it", () => {
@@ -133,6 +140,36 @@ test("work queued before a pause, or an answer during one, waits for the resume"
   assert.equal(claim("w1", at(10))!.context.answers.length, 1);
 });
 
+test("a recheck that comes due while its rule is paused waits for the resume", () => {
+  clean();
+  heartbeat("w1", [], at(0));
+  ingest("app", { id: "paused-recheck", type: "feedback.new", subject: "#recheck" }, at(0));
+  const first = claim("w1", at(1))!;
+  finish(
+    first.run,
+    first.token,
+    {
+      outcome: "done",
+      summary: "等复查",
+      later: [{ key: "verify", at: new Date(at(100)).toISOString(), about: "核对结果" }],
+    },
+    at(2),
+  );
+  pause("意见", { reason: "先停" }, at(3));
+  tick(at(101));
+  const waiting = runsOf("意见").find((run) => run.state === "queued");
+  assert.ok(waiting, "the due recheck has a queued round");
+  assert.equal(claim("w1", at(102)), null, "the queued round isn't handed out while paused");
+  assert.equal(runsOf("意见").find((run) => run.id === waiting.id)!.state, "queued", "and isn't lost");
+  resume("意见", at(103));
+  const job = claim("w1", at(104))!;
+  assert.equal(job.run, waiting.id);
+  assert.deepEqual(
+    job.context.timers.map((timer: { key: string; about: string }) => [timer.key, timer.about]),
+    [["verify", "核对结果"]],
+  );
+});
+
 test("running now queues one run through the usual path, marked as the owner's", () => {
   clean();
   heartbeat("w1", [], at(0));
@@ -173,6 +210,41 @@ test("running now doesn't wait out a retry, and isn't for a paused or unknown ru
   assert.throws(() => resume("没有的", at(5)), /没有这条规则/);
   assert.throws(() => pause("每周清理", {}, at(5)), /别处/);
   resume("早报", at(6));
+});
+
+test("a manual run queued while a round is going goes at once when that round fails into it", () => {
+  clean();
+  heartbeat("w1", [], at(0));
+  ingest("app", { id: "manual-merge", type: "feedback.new", subject: "#12" }, at(0));
+  const running = claim("w1", at(1))!;
+  const manual = execute("runRule", ["意见", "owner", { subject: "#12" }], at(1));
+  assert.notEqual(manual.run, running.run, "the running round leaves the manual one queued");
+  finish(running.run, running.token, { outcome: "failed", error: "网络断了" }, at(2));
+  const merged = stateOf(at(2)).runs.find((r: any) => r.id === running.run)!;
+  assert.equal(merged.manual, true, "the waiting manual round keeps its mark");
+  assert.deepEqual(
+    merged.events.map((e: any) => e.type).sort(),
+    ["feedback.new", "run.manual"],
+    "its event is carried into the retried round",
+  );
+  assert.equal(
+    claim("w1", at(3))?.run,
+    running.run,
+    "the owner's run goes at once instead of waiting out the failed round's backoff",
+  );
+});
+
+test("the third failure reports the immediate retry requested while the run was busy", () => {
+  clean();
+  heartbeat("w1", [], at(0));
+  ingest("app", { id: "manual-third", type: "feedback.new", subject: "#12" }, at(0));
+  for (const minute of [1, 7, 18]) {
+    const job = claim("w1", at(minute))!;
+    if (minute === 18) execute("runRule", ["意见", "owner", { subject: "#12" }], at(minute));
+    finish(job.run, job.token, { outcome: "failed", error: "网络断了" }, at(minute + 1));
+  }
+  assert.equal(claim("w1", at(19))?.attempt, 4);
+  assert.match(all<{ text: string }>("SELECT text FROM cards")[0].text, /10:19 会自动再试/);
 });
 
 test("a replay hands the rule the very events its pause skipped, each once, after the pause is lifted", () => {
@@ -233,6 +305,33 @@ test("a replay hands the rule the very events its pause skipped, each once, afte
   );
 });
 
+test("a replay that merges into an already queued run stays out of that run's story", () => {
+  clean();
+  heartbeat("w1", [], at(0));
+  const first = ingest("app", { id: "m1", type: "feedback.new", subject: "#7", summary: "#7 的意见" }, at(1)).event;
+  const [queued] = runsOf("意见");
+  assert.equal(queued.state, "queued");
+  pause("意见", { reason: "下游在修" }, at(2));
+  const second = ingest("app", { id: "m2", type: "feedback.new", subject: "#7", summary: "#7 的意见" }, at(3)).event;
+  resume("意见", at(4));
+  const done = replay("意见", [second], at(5));
+  assert.deepEqual(done.events, [second]);
+  assert.deepEqual(done.runs, [queued.id], "merged into the run already waiting");
+  assert.deepEqual(
+    runsOf("意见").map((run) => run.id),
+    [queued.id],
+  );
+  assert.deepEqual(
+    eventOutcome(getView(), "app", second)!.runs.map((run) => run.run),
+    [queued.id],
+  );
+  const story = formatWhy(queued.id, why(queued.id));
+  assert.equal((story.match(/触发事件/g) ?? []).length, 1, story);
+  assert.doesNotMatch(story, /本人补跑暂停时跳过的事件/);
+  const job = claim("w1", at(6))!;
+  assert.deepEqual(job.context.events.map((event) => event.id).sort(), ["m1", "m2"]);
+});
+
 test("pausing again with nothing new adds no fact and keeps when it started", () => {
   clean();
   const first = pause("意见", { reason: "先停" }, at(1));
@@ -243,6 +342,38 @@ test("pausing again with nothing new adds no fact and keeps when it started", ()
   assert.deepEqual([moved.changed, moved.paused.reason, moved.paused.since], [true, "还在修", first.paused.since]);
   assert.equal(resume("意见", at(4)).changed, true);
   assert.equal(resume("意见", at(5)).changed, false, "lifting twice changes nothing");
+});
+
+test("a paused rule taken out of the rules file can still have its pause lifted", () => {
+  clean();
+  const original = readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8");
+  const without = JSON.parse(original);
+  without.rules = without.rules.filter((rule: { name: string }) => rule.name !== "意见");
+  const paused = pause("意见", { reason: "先停" }, at(1));
+  try {
+    execute("rules", [parseRules(JSON.stringify(without))], at(2));
+    assert.equal(
+      stateOf(at(3)).pauses.find((entry: any) => entry.name === "意见")?.reason,
+      "先停",
+      "the pause stays on record after its rule leaves the file",
+    );
+    assert.equal(
+      stateOf(at(3)).lines.some((entry: any) => entry.name === "意见"),
+      false,
+    );
+    const lifted = resume("意见", at(4));
+    assert.deepEqual(
+      [lifted.changed, lifted.rule, lifted.paused.reason, lifted.paused.since],
+      [true, "意见", "先停", paused.paused.since],
+    );
+    assert.equal(
+      stateOf(at(5)).pauses.some((entry: any) => entry.name === "意见"),
+      false,
+    );
+  } finally {
+    execute("rules", [parseRules(original)], at(6));
+  }
+  assert.equal(line("意见", at(7)).paused, null, "putting the rule back doesn't bring the lifted pause back");
 });
 
 // Last: a rebuild replays the whole log, including what the fixture resets above only cleared from the projection.

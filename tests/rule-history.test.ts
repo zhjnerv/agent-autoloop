@@ -1,6 +1,6 @@
 // A rule's history must keep the same rows and linked events as state, across the page boundary, without listing active runs.
 // Listing runs without a rule must not open history to anyone but the owner, and an empty rule name or a cursor that isn't
-// a run number must be refused rather than read as "every rule" or "from the start".
+// a run number must be refused by both runs and state rather than read as "every rule" or "from the start".
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
@@ -59,9 +59,12 @@ test("finished runs page across rules with their events, even across newer unfin
     assert.equal(await get("/v1/runs"), 401, "no key");
     assert.equal(await get("/v1/runs", keys.source), 401, "a source's key");
     assert.equal(await get("/v1/runs", keys.worker), 401, "a worker's key");
-    for (const query of ["rule=", "before=0", "before=abc", "before=-1", "before=1e3", "before=9007199254740993"])
+    for (const query of ["rule=", "before=0", "before=abc", "before=-1", "before=1e3", "before=9007199254740993"]) {
       assert.equal(await get(`/v1/runs?${query}`, keys.owner), 400, query);
+      if (!query.startsWith("rule=")) assert.equal(await get(`/v1/state?${query}`, keys.owner), 400, query);
+    }
     assert.equal(await get("/v1/runs", keys.owner), 200);
+    assert.equal(await get("/v1/state", keys.owner), 200);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.ref }}
@@ -33,21 +35,29 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - if: steps.scope.outputs.scope != 'docs'
+      - id: reuse
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-reuse.ts
+      - if: steps.reuse.outputs.reuse != 'true' && steps.scope.outputs.scope != 'docs'
         run: npm ci
-      - if: steps.scope.outputs.scope != 'docs'
+      - if: steps.reuse.outputs.reuse != 'true' && steps.scope.outputs.scope != 'docs'
         run: npm run format:check
-      - if: steps.scope.outputs.scope != 'docs'
+      - if: steps.reuse.outputs.reuse != 'true' && steps.scope.outputs.scope != 'docs'
         run: npm run typecheck
-      - if: runner.os != 'Windows' && (steps.scope.outputs.scope == 'normal' || steps.scope.outputs.scope == 'kernel')
+      - if: steps.reuse.outputs.reuse != 'true' && runner.os != 'Windows' && (steps.scope.outputs.scope == 'normal' || steps.scope.outputs.scope == 'kernel')
         run: npm run test:quick
-      - if: steps.scope.outputs.scope == 'kernel'
+      - if: steps.reuse.outputs.reuse != 'true' && steps.scope.outputs.scope == 'kernel'
         run: npm run test:sim
-      - if: runner.os != 'Windows' && steps.scope.outputs.scope == 'full'
+      - if: steps.reuse.outputs.reuse != 'true' && runner.os != 'Windows' && steps.scope.outputs.scope == 'full'
         run: npm test
-      - if: runner.os == 'Windows' && steps.scope.outputs.scope != 'docs'
+      - if: steps.reuse.outputs.reuse != 'true' && runner.os == 'Windows' && steps.scope.outputs.scope != 'docs'
         run: npm run test:windows
-      - if: runner.os != 'Windows' && steps.scope.outputs.scope != 'docs'
+      - if: steps.reuse.outputs.reuse != 'true' && runner.os != 'Windows' && steps.scope.outputs.scope != 'docs'
         run: sh scripts/install-smoke.sh
-      - if: runner.os == 'Windows' && steps.scope.outputs.scope != 'docs'
+      - if: steps.reuse.outputs.reuse != 'true' && runner.os == 'Windows' && steps.scope.outputs.scope != 'docs'
         run: node --disable-warning=ExperimentalWarning scripts/install-smoke-windows.ts
+      - name: verified-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}
+        if: github.event_name == 'pull_request' && steps.scope.outputs.scope != 'docs'
+        run: echo "Platform checks passed"
